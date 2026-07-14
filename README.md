@@ -190,4 +190,10 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting. Claudex is available
 
 ## Star History
 
-[View Claudex's growth on Star History →](https://www.star-history.com/?repos=liuzhao1225%2Fclaudex&type=date&legend=top-left)
+<a href="https://www.star-history.com/?repos=liuzhao1225%2Fclaudex&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=liuzhao1225/claudex&type=date&theme=dark&legend=top-left&sealed_token=mr3AelFbeiQFUtpfh1FIIksnxRswny33p_-RbadMn2xGk6PwVM1yY2IKT87mj6RHSJz53fT7zrnE1REuZOaBWMXKDNxRoDbb81y3BL6dCtFkrUAfQwtIMQ" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=liuzhao1225/claudex&type=date&legend=top-left&sealed_token=mr3AelFbeiQFUtpfh1FIIksnxRswny33p_-RbadMn2xGk6PwVM1yY2IKT87mj6RHSJz53fT7zrnE1REuZOaBWMXKDNxRoDbb81y3BL6dCtFkrUAfQwtIMQ" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=liuzhao1225/claudex&type=date&legend=top-left&sealed_token=mr3AelFbeiQFUtpfh1FIIksnxRswny33p_-RbadMn2xGk6PwVM1yY2IKT87mj6RHSJz53fT7zrnE1REuZOaBWMXKDNxRoDbb81y3BL6dCtFkrUAfQwtIMQ" />
+ </picture>
+</a>
