@@ -82,6 +82,71 @@ teardown() {
   [[ "$output" == *gpt-5.6-sol* ]]
 }
 
+@test "waits for a model while CPA finishes loading its catalog" {
+  catalog_count="$TEST_HOME/catalog-count"
+  printf '%s\n' 0 >"$catalog_count"
+  models_response() {
+    count=$(cat "$catalog_count")
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$catalog_count"
+    if [ "$count" -lt 3 ]; then
+      printf '%s\n' '{"data":[]}'
+    else
+      printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"}]}'
+    fi
+  }
+  sleep() { return 0; }
+
+  run wait_for_model gpt-5.6-sol 5
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"id":"gpt-5.6-sol"'* ]]
+  [ "$(cat "$catalog_count")" -eq 3 ]
+}
+
+@test "recovers when the model catalog is temporarily unreachable" {
+  catalog_count="$TEST_HOME/catalog-count"
+  printf '%s\n' 0 >"$catalog_count"
+  models_response() {
+    count=$(cat "$catalog_count")
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$catalog_count"
+    [ "$count" -gt 1 ] || return 1
+    printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"}]}'
+  }
+  sleep() { return 0; }
+
+  run wait_for_model gpt-5.6-sol 3
+  [ "$status" -eq 0 ]
+  [ "$(cat "$catalog_count")" -eq 2 ]
+}
+
+@test "keeps the last valid catalog when a later query fails" {
+  catalog_count="$TEST_HOME/catalog-count"
+  printf '%s\n' 0 >"$catalog_count"
+  models_response() {
+    count=$(cat "$catalog_count")
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$catalog_count"
+    [ "$count" -lt 2 ] || return 1
+    printf '%s\n' '{"data":[{"id":"gpt-5.5"}]}'
+  }
+  sleep() { return 0; }
+
+  run wait_for_model gpt-5.6-sol 3
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'"id":"gpt-5.5"'* ]]
+}
+
+@test "distinguishes an unreachable catalog from a missing model" {
+  models_response() { return 1; }
+  sleep() { return 0; }
+
+  run wait_for_model gpt-5.6-sol 2
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"catalog checks"* ]]
+  [[ "$output" != *'"data"'* ]]
+}
+
 @test "does not trust a stale or unrelated PID" {
   ensure_dirs
   CPA_BIN="$TEST_HOME/private/cli-proxy-api"
@@ -105,6 +170,189 @@ teardown() {
   wait "$private_pid" 2>/dev/null || true
 
   [ "$status" -eq 0 ]
+}
+
+@test "migrates a healthy v0.1.0 PID identity written in another locale" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  "$CPA_BIN" 30 &
+  private_pid=$!
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN")
+  {
+    printf '%s\n' "$private_pid"
+    printf '%s\n' "$runtime_cpa"
+    printf '%s\n' '二  7月/14 19:20:58 2026'
+  } >"$PID_FILE"
+  chmod 600 "$PID_FILE"
+  health_ok() { return 0; }
+
+  run owned_pid
+  canonical_start=$(process_start_identity "$private_pid")
+  health_ok() { return 1; }
+  run owned_pid
+  kill "$private_pid" 2>/dev/null || true
+  wait "$private_pid" 2>/dev/null || true
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "$private_pid" ]
+  [ "$(sed -n '3p' "$PID_FILE")" = "$canonical_start" ]
+  [ "$(file_mode "$PID_FILE")" = 600 ]
+}
+
+@test "rejects legacy PID migration when the executable path does not match" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  /bin/sleep 30 &
+  unrelated_pid=$!
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN")
+  write_pid_file "$unrelated_pid" "$runtime_cpa" 'legacy-localized-start'
+  health_ok() { return 0; }
+
+  run owned_pid
+  kill "$unrelated_pid" 2>/dev/null || true
+  wait "$unrelated_pid" 2>/dev/null || true
+
+  [ "$status" -eq 1 ]
+  [ "$(sed -n '3p' "$PID_FILE")" = legacy-localized-start ]
+}
+
+@test "preserves an unhealthy legacy private process for safe recovery" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  "$CPA_BIN" 30 &
+  private_pid=$!
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN")
+  write_pid_file "$private_pid" "$runtime_cpa" 'legacy-localized-start'
+  health_ok() { return 1; }
+
+  run stop_proxy
+
+  [ "$status" -ne 0 ]
+  kill -0 "$private_pid"
+  [ -f "$PID_FILE" ]
+  [ "$(sed -n '3p' "$PID_FILE")" = legacy-localized-start ]
+  [[ "$output" == *"was not stopped"* ]]
+
+  kill "$private_pid" 2>/dev/null || true
+  wait "$private_pid" 2>/dev/null || true
+}
+
+@test "status reports an unverified live legacy process instead of stopped" {
+  PORT=8317
+  MODEL=gpt-5.6-sol
+  load_settings() { return 0; }
+  health_ok() { return 1; }
+  owned_pid() { return 2; }
+
+  run status_command
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"live private process"* ]]
+  [[ "$output" != *"stopped"* ]]
+}
+
+@test "preserves a legacy PID when canonical identity cannot be read" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  "$CPA_BIN" 30 &
+  private_pid=$!
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN")
+  write_pid_file "$private_pid" "$runtime_cpa" 'legacy-localized-start'
+  health_ok() { return 0; }
+  original_process_start_identity=$(process_start_identity "$private_pid")
+  process_start_identity() {
+    [ "$1" != "$private_pid" ] || return 1
+    printf '%s\n' "$original_process_start_identity"
+  }
+
+  run owned_pid
+  kill "$private_pid" 2>/dev/null || true
+  wait "$private_pid" 2>/dev/null || true
+
+  [ "$status" -eq 2 ]
+  [ "$(sed -n '3p' "$PID_FILE")" = legacy-localized-start ]
+}
+
+@test "preserves a legacy PID when its canonical rewrite fails" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  "$CPA_BIN" 30 &
+  private_pid=$!
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN")
+  write_pid_file "$private_pid" "$runtime_cpa" 'legacy-localized-start'
+  health_ok() { return 0; }
+  write_pid_file() { return 1; }
+
+  run owned_pid
+  kill "$private_pid" 2>/dev/null || true
+  wait "$private_pid" 2>/dev/null || true
+
+  [ "$status" -eq 2 ]
+  [ "$(sed -n '3p' "$PID_FILE")" = legacy-localized-start ]
+}
+
+@test "cleans a temporary PID file when its atomic move fails" {
+  ensure_dirs
+  mv() { return 1; }
+
+  run write_pid_file 123 /private/cli-proxy-api canonical-start
+
+  [ "$status" -ne 0 ]
+  [ ! -e "$PID_FILE" ]
+  [ ! -e "$PID_FILE.tmp.$$" ]
+}
+
+@test "terminates a new proxy when its PID file cannot be recorded" {
+  ensure_dirs
+  mkdir -p "$TEST_HOME/private"
+  cp /bin/sleep "$TEST_HOME/private/cli-proxy-api"
+  chmod +x "$TEST_HOME/private/cli-proxy-api"
+  CPA_BIN="$TEST_HOME/private/cli-proxy-api"
+  PORT=8317
+  MODEL=gpt-5.6-sol
+  LOCAL_TOKEN=test-token
+  save_settings
+  write_proxy_config
+  health_ok() { return 1; }
+  port_is_listening() { return 1; }
+  nohup() { exec /bin/sleep 30; }
+  process_start_identity() { printf '%s\n' canonical-start; }
+  process_matches_proxy() { return 0; }
+  started_pid_file="$TEST_HOME/started-pid"
+  write_pid_file() {
+    printf '%s\n' "$1" >"$started_pid_file"
+    return 1
+  }
+
+  run start_proxy
+  started_pid=$(cat "$started_pid_file")
+  alive=false
+  process_state=$(ps -p "$started_pid" -o stat= 2>/dev/null | sed 's/^[[:space:]]*//' || true)
+  case "$process_state" in
+    '' | Z*) ;;
+    *)
+    alive=true
+    kill -KILL "$started_pid" 2>/dev/null || true
+      ;;
+  esac
+
+  [ "$status" -ne 0 ]
+  [ "$alive" = false ]
+  [[ "$output" == *"new process was terminated"* ]]
 }
 
 @test "injects documented gateway variables and the default model once" {
@@ -164,6 +412,28 @@ SCRIPT
   [ "$status" -eq 0 ]
   [[ "$output" == *"model=gpt-alt"* ]]
   [[ "$output" == *"args=<--model><gpt-alt><--print><hello>"* ]]
+}
+
+@test "launch distinguishes an unreachable catalog from a missing model" {
+  mkdir -p "$TEST_HOME/fake-bin"
+  cat >"$TEST_HOME/fake-bin/claude" <<'SCRIPT'
+#!/usr/bin/env bash
+exit 0
+SCRIPT
+  chmod +x "$TEST_HOME/fake-bin/claude"
+  export PATH="$TEST_HOME/fake-bin:$PATH"
+
+  PORT=8317
+  MODEL=gpt-5.6-sol
+  LOCAL_TOKEN=test-token
+  load_settings() { return 0; }
+  start_proxy() { return 0; }
+  wait_for_model() { return 2; }
+
+  run launch_claude
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not query the model catalog"* ]]
+  [[ "$output" != *"is unavailable"* ]]
 }
 
 @test "doctor never prints the local token" {
@@ -262,6 +532,7 @@ SCRIPT
   models_response() {
     printf '%s\n' '{"data":[{"id":"gpt-5.4"},{"id":"gpt-5.5"}]}'
   }
+  sleep() { return 0; }
 
   run setup_command --model gpt-5.6-sol
   [ "$status" -ne 0 ]
@@ -290,7 +561,7 @@ SCRIPT
   cp "$REPO_ROOT/bin/claudex" "$BIN_DIR/claudex"
   chmod +x "$BIN_DIR/claudex"
   cp "$REPO_ROOT/deps/cliproxyapi.lock" "$LOCK_FILE"
-  printf '%s\n' 0.1.0 >"$DATA_DIR/VERSION"
+  printf '%s\n' 0.1.1 >"$DATA_DIR/VERSION"
   PORT=8317
   MODEL=gpt-5.6-sol
   LOCAL_TOKEN=test-token
@@ -299,7 +570,7 @@ SCRIPT
 
   release_fixture="$TEST_HOME/release"
   mkdir -p "$release_fixture"
-  printf '%s\n' 0.1.1 >"$release_fixture/VERSION"
+  printf '%s\n' 0.1.2 >"$release_fixture/VERSION"
   cat >"$release_fixture/install.sh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -e
@@ -333,5 +604,5 @@ SCRIPT
   [[ "$output" == *"rolling back"* ]]
   cmp -s "$BIN_DIR/claudex" "$REPO_ROOT/bin/claudex"
   cmp -s "$LOCK_FILE" "$REPO_ROOT/deps/cliproxyapi.lock"
-  [ "$(tr -d '[:space:]' <"$DATA_DIR/VERSION")" = 0.1.0 ]
+  [ "$(tr -d '[:space:]' <"$DATA_DIR/VERSION")" = 0.1.1 ]
 }

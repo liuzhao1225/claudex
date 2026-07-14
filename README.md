@@ -113,7 +113,7 @@ The proxy itself still sends prompts and credentials to the selected upstream se
 The one-line installer is a convenience bootstrap. For an auditable installation, verify the immutable release and build attestation first:
 
 ```bash
-version=v0.1.0
+version=v0.1.1
 
 gh release download "$version" \
   --repo liuzhao1225/claudex \
@@ -183,7 +183,7 @@ shellcheck install.sh bin/claudex scripts/*.sh
 shfmt -d -i 2 -ci install.sh bin/claudex scripts/*.sh
 bats tests
 ./scripts/verify-dependency-lock.sh
-./scripts/package.sh v0.1.0 dist
+./scripts/package.sh v0.1.1 dist
 ```
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting. Claudex is available under the [MIT License](LICENSE).

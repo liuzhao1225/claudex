@@ -47,7 +47,7 @@ teardown() {
   [ "$status" -eq 0 ]
   [ -x "$TEST_HOME/.local/bin/claudex" ]
   [ -f "$TEST_HOME/.local/share/claudex/deps/cliproxyapi.lock" ]
-  [ "$(tr -d '[:space:]' <"$TEST_HOME/.local/share/claudex/VERSION")" = 0.1.0 ]
+  [ "$(tr -d '[:space:]' <"$TEST_HOME/.local/share/claudex/VERSION")" = 0.1.1 ]
 }
 
 @test "PATH modification is idempotent" {
@@ -95,10 +95,10 @@ teardown() {
 
 @test "release package contains only the expected runtime files" {
   output_dir="$TEST_HOME/dist"
-  run "$REPO_ROOT/scripts/package.sh" v0.1.0 "$output_dir"
+  run "$REPO_ROOT/scripts/package.sh" v0.1.1 "$output_dir"
   [ "$status" -eq 0 ]
 
-  run tar -tzf "$output_dir/claudex-v0.1.0.tar.gz"
+  run tar -tzf "$output_dir/claudex-v0.1.1.tar.gz"
   [ "$status" -eq 0 ]
   [[ "$output" == *"./bin/claudex"* ]]
   [[ "$output" == *"./deps/cliproxyapi.lock"* ]]

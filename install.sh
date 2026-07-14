@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-CLAUDEX_VERSION="0.1.0"
+CLAUDEX_VERSION="0.1.1"
 CLAUDEX_REPOSITORY="liuzhao1225/claudex"
 
 : "${HOME:?HOME must be set}"
