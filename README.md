@@ -2,25 +2,36 @@
 
 [中文文档](README.zh-CN.md)
 
-Run OpenAI Codex subscription models inside Claude Code through a private, localhost-only [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instance.
+### Claude Code's shell. GPT-5.6 Sol's brain. One command.
+
+Run OpenAI Codex subscription models inside Claude Code through a private, localhost-only [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) instance—without changing your existing Claude Code or Codex setup.
+
+> “If this gets blocked, I owe you a reset.”
+>
+> — [Tibo, after sharing the original three-step `claudex` recipe](https://x.com/thsottiaux/status/2076119366647894371)
+
+[![Release](https://img.shields.io/github/v/release/liuzhao1225/claudex)](https://github.com/liuzhao1225/claudex/releases/latest)
+[![CI](https://github.com/liuzhao1225/claudex/actions/workflows/ci.yml/badge.svg)](https://github.com/liuzhao1225/claudex/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## Install
+
+```bash
+curl -fsSL https://github.com/liuzhao1225/claudex/releases/latest/download/install.sh | bash
+```
+
+**Claude Code orchestration · Codex models · localhost-only · reversible install**
 
 > [!CAUTION]
-> Claudex is an unofficial community project. It is not affiliated with, endorsed by, or supported by OpenAI, Anthropic, or the CLIProxyAPI maintainers. Anthropic says it does not support routing Claude Code to non-Claude models through a gateway. OpenAI's general Terms restrict automated extraction and bypassing protective limits, while some plan guidance separately prohibits using ChatGPT to power third-party services. Using this project may put your account at risk. Read [Account and policy risk](#account-and-policy-risk) before installing.
+> Claudex is an unofficial community project. Tibo's post is personal commentary—not an OpenAI policy statement, terms exception, endorsement, or account-safety guarantee. Anthropic does not support routing Claude Code to non-Claude models through a gateway. Using this project may put your account at risk; read [Account and policy risk](#account-and-policy-risk) before installing.
 
-## Quick install
-
-Prerequisites:
+### Requirements
 
 - macOS or Linux on arm64 or x86_64
 - [Claude Code](https://code.claude.com/docs/en/installation)
 - A ChatGPT account with Codex access
 - `curl`, `tar`, and either `shasum` or `sha256sum`
-
-Run one command:
-
-```bash
-curl -fsSL https://github.com/liuzhao1225/claudex/releases/latest/download/install.sh | bash
-```
 
 The installer downloads a checksum-pinned CLIProxyAPI binary into Claudex's private data directory, creates a localhost-only configuration, opens Codex OAuth, starts the proxy, and verifies that `gpt-5.6-sol` is available. OAuth authorization in the browser still requires your interaction.
 
@@ -29,6 +40,8 @@ Then launch Claude Code with:
 ```bash
 claudex
 ```
+
+If Claudex saved you setup time, consider [starring the repository](https://github.com/liuzhao1225/claudex).
 
 Claude Code is required. The installer stops without changing anything if it is missing and prints its official installation link. The Codex CLI is optional because CLIProxyAPI performs its own OAuth flow; when it is missing, Claudex prints the [official Codex installation link](https://github.com/openai/codex) and continues.
 
