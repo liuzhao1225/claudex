@@ -171,3 +171,7 @@ bats tests
 ```
 
 安全问题请阅读 [SECURITY.md](SECURITY.md)。项目采用 [MIT License](LICENSE)。
+
+## Star History
+
+[在 Star History 查看 Claudex 的增长曲线 →](https://www.star-history.com/?repos=liuzhao1225%2Fclaudex&type=date&legend=top-left)

@@ -187,3 +187,7 @@ bats tests
 ```
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting. Claudex is available under the [MIT License](LICENSE).
+
+## Star History
+
+[View Claudex's growth on Star History →](https://www.star-history.com/?repos=liuzhao1225%2Fclaudex&type=date&legend=top-left)
