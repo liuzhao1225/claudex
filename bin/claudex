@@ -1,0 +1,1178 @@
+#!/usr/bin/env bash
+
+# Claudex - run Claude Code through a private CLIProxyAPI instance backed by
+# the user's own Codex OAuth session.
+
+set -euo pipefail
+
+CLAUDEX_VERSION="0.1.0"
+CLAUDEX_REPOSITORY="liuzhao1225/claudex"
+DEFAULT_MODEL="gpt-5.6-sol"
+DEFAULT_PORT="8317"
+OAUTH_CALLBACK_PORT="1455"
+
+: "${HOME:?HOME must be set}"
+
+CONFIG_DIR="${CLAUDEX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claudex}"
+DATA_DIR="${CLAUDEX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claudex}"
+STATE_DIR="${CLAUDEX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claudex}"
+BIN_DIR="${CLAUDEX_BIN_DIR:-$HOME/.local/bin}"
+CONFIG_DIR=$(printf '%s' "$CONFIG_DIR" | sed 's://*:/:g; s:/$::')
+DATA_DIR=$(printf '%s' "$DATA_DIR" | sed 's://*:/:g; s:/$::')
+STATE_DIR=$(printf '%s' "$STATE_DIR" | sed 's://*:/:g; s:/$::')
+BIN_DIR=$(printf '%s' "$BIN_DIR" | sed 's://*:/:g; s:/$::')
+
+SETTINGS_FILE="$CONFIG_DIR/settings"
+CPA_CONFIG="$CONFIG_DIR/cliproxyapi.yaml"
+AUTH_DIR="$DATA_DIR/auth"
+CPA_ROOT="$DATA_DIR/cliproxyapi"
+LOCK_FILE="$DATA_DIR/deps/cliproxyapi.lock"
+PID_FILE="$STATE_DIR/cliproxyapi.pid"
+LOG_FILE="$STATE_DIR/cliproxyapi.log"
+HEADER_FILE="$STATE_DIR/curl-headers"
+ROLLBACK_DIR="$STATE_DIR/rollback"
+LOCK_DIR="$STATE_DIR/operation.lock"
+CPA_BIN="$CPA_ROOT/current/cli-proxy-api"
+OWNERSHIP_MARKER_NAME=".claudex-owned"
+OWNERSHIP_MARKER_VALUE="claudex-owned-v1"
+LOCK_HELD=false
+
+PORT=""
+MODEL=""
+LOCAL_TOKEN=""
+
+info() {
+  printf 'claudex: %s\n' "$*"
+}
+
+warn() {
+  printf 'claudex: warning: %s\n' "$*" >&2
+}
+
+die() {
+  printf 'claudex: error: %s\n' "$*" >&2
+  exit 1
+}
+
+command_exists() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+validate_managed_path() {
+  label=$1
+  path=$2
+  case "$path" in
+    /*) ;;
+    *) die "$label must be an absolute path: $path" ;;
+  esac
+  case "$path" in
+    / | "$HOME" | *'/../'* | *'/./'* | *'//'* | */.. | */.) die "unsafe $label: $path" ;;
+  esac
+  [ "$(basename "$path")" = claudex ] || die "$label must end in /claudex: $path"
+}
+
+validate_managed_paths() {
+  validate_managed_path "configuration directory" "$CONFIG_DIR"
+  validate_managed_path "data directory" "$DATA_DIR"
+  validate_managed_path "state directory" "$STATE_DIR"
+  [ "$CONFIG_DIR" != "$DATA_DIR" ] && [ "$CONFIG_DIR" != "$STATE_DIR" ] && [ "$DATA_DIR" != "$STATE_DIR" ] ||
+    die "configuration, data, and state directories must be distinct"
+  case "$CONFIG_DIR/" in "$DATA_DIR/"* | "$STATE_DIR/"*) die "managed directories must not overlap" ;; esac
+  case "$DATA_DIR/" in "$CONFIG_DIR/"* | "$STATE_DIR/"*) die "managed directories must not overlap" ;; esac
+  case "$STATE_DIR/" in "$CONFIG_DIR/"* | "$DATA_DIR/"*) die "managed directories must not overlap" ;; esac
+}
+
+mark_owned_dir() {
+  directory=$1
+  marker="$directory/$OWNERSHIP_MARKER_NAME"
+  if [ -d "$directory" ] && [ ! -f "$marker" ]; then
+    if find "$directory" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null | grep -q .; then
+      die "refusing to adopt non-empty unmanaged directory: $directory"
+    fi
+  fi
+  mkdir -p "$directory"
+  printf '%s\n' "$OWNERSHIP_MARKER_VALUE" >"$marker.tmp.$$"
+  chmod 600 "$marker.tmp.$$"
+  mv -f "$marker.tmp.$$" "$marker"
+  chmod 700 "$directory" 2>/dev/null || true
+}
+
+directory_is_owned() {
+  directory=$1
+  marker="$directory/$OWNERSHIP_MARKER_NAME"
+  [ -f "$marker" ] && [ "$(tr -d '[:space:]' <"$marker")" = "$OWNERSHIP_MARKER_VALUE" ]
+}
+
+safe_remove_owned_dir() {
+  directory=$1
+  [ -e "$directory" ] || return 0
+  directory_is_owned "$directory" || die "refusing to remove unmanaged directory: $directory"
+  rm -rf -- "$directory"
+}
+
+release_lock() {
+  if [ "$LOCK_HELD" = owner ]; then
+    existing_token=$(sed -n '1p' "$LOCK_DIR/token" 2>/dev/null || true)
+    if [ -n "${CLAUDEX_LOCK_TOKEN:-}" ] && [ "$existing_token" = "$CLAUDEX_LOCK_TOKEN" ]; then
+      rm -rf -- "$LOCK_DIR"
+    fi
+  fi
+  LOCK_HELD=false
+}
+
+lock_signal_exit() {
+  signal_status=$1
+  release_lock
+  exit "$signal_status"
+}
+
+acquire_lock() {
+  [ "$LOCK_HELD" != false ] && return 0
+  umask 077
+  mark_owned_dir "$STATE_DIR"
+  if [ -z "${CLAUDEX_LOCK_TOKEN:-}" ]; then
+    CLAUDEX_LOCK_TOKEN="$$-$(date +%s)-${RANDOM:-0}"
+    export CLAUDEX_LOCK_TOKEN
+  fi
+
+  attempts=0
+  while [ "$attempts" -lt 50 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$CLAUDEX_LOCK_TOKEN" >"$LOCK_DIR/token"
+      printf '%s\n' "$$" >"$LOCK_DIR/pid"
+      chmod 600 "$LOCK_DIR/token" "$LOCK_DIR/pid"
+      LOCK_HELD=owner
+      trap 'release_lock' EXIT
+      trap 'lock_signal_exit 129' HUP
+      trap 'lock_signal_exit 130' INT
+      trap 'lock_signal_exit 143' TERM
+      return 0
+    fi
+
+    existing_token=$(sed -n '1p' "$LOCK_DIR/token" 2>/dev/null || true)
+    if [ -n "$existing_token" ] && [ "$existing_token" = "$CLAUDEX_LOCK_TOKEN" ]; then
+      LOCK_HELD=reentrant
+      return 0
+    fi
+
+    lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+    case "$lock_pid" in
+      '' | *[!0-9]*) ;;
+      *)
+        if ! kill -0 "$lock_pid" >/dev/null 2>&1; then
+          rm -rf -- "$LOCK_DIR"
+          continue
+        fi
+        ;;
+    esac
+    sleep 0.1
+    attempts=$((attempts + 1))
+  done
+  die "another Claudex operation is in progress"
+}
+
+run_locked() {
+  acquire_lock
+  set +e
+  (
+    set -euo pipefail
+    "$@"
+  )
+  locked_status=$?
+  set -e
+  release_lock
+  return "$locked_status"
+}
+
+ensure_dirs() {
+  umask 077
+  mark_owned_dir "$CONFIG_DIR"
+  mark_owned_dir "$DATA_DIR"
+  mark_owned_dir "$STATE_DIR"
+  mkdir -p "$AUTH_DIR" "$CPA_ROOT" "$DATA_DIR/deps"
+  chmod 700 "$AUTH_DIR" "$CPA_ROOT" "$DATA_DIR/deps" 2>/dev/null || true
+}
+
+setting_get() {
+  key=$1
+  [ -f "$SETTINGS_FILE" ] || return 1
+  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$SETTINGS_FILE"
+}
+
+load_settings() {
+  [ -f "$SETTINGS_FILE" ] || return 1
+  PORT=$(setting_get PORT || true)
+  MODEL=$(setting_get MODEL || true)
+  LOCAL_TOKEN=$(setting_get LOCAL_TOKEN || true)
+  [ -n "$PORT" ] && [ -n "$MODEL" ] && [ -n "$LOCAL_TOKEN" ]
+}
+
+save_settings() {
+  tmp="$SETTINGS_FILE.tmp.$$"
+  umask 077
+  {
+    printf 'PORT=%s\n' "$PORT"
+    printf 'MODEL=%s\n' "$MODEL"
+    printf 'LOCAL_TOKEN=%s\n' "$LOCAL_TOKEN"
+  } >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$SETTINGS_FILE"
+}
+
+lock_get() {
+  key=$1
+  [ -f "$LOCK_FILE" ] || return 1
+  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$LOCK_FILE"
+}
+
+validate_model() {
+  case "$1" in
+    '' | *[!A-Za-z0-9._:/-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+validate_version() {
+  printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+}
+
+checksum_file() {
+  file=$1
+  if command_exists shasum; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command_exists sha256sum; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+random_token() {
+  if command_exists openssl; then
+    openssl rand -hex 32
+  elif [ -r /dev/urandom ] && command_exists od; then
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
+  else
+    return 1
+  fi
+}
+
+target_for() {
+  os=${1:-$(uname -s)}
+  arch=${2:-$(uname -m)}
+
+  case "$os" in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    *) return 1 ;;
+  esac
+
+  case "$arch" in
+    arm64 | aarch64) arch=aarch64 ;;
+    x86_64 | amd64) arch=amd64 ;;
+    *) return 1 ;;
+  esac
+
+  printf '%s_%s\n' "$os" "$arch"
+}
+
+port_is_listening() {
+  port=$1
+  if command_exists lsof; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+    return $?
+  fi
+  if command_exists ss; then
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}$"
+    return $?
+  fi
+  if command_exists nc; then
+    nc -z 127.0.0.1 "$port" >/dev/null 2>&1
+    return $?
+  fi
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
+}
+
+find_free_port() {
+  candidate=${1:-$DEFAULT_PORT}
+  end=$((candidate + 82))
+  while [ "$candidate" -le "$end" ]; do
+    if ! port_is_listening "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    candidate=$((candidate + 1))
+  done
+  return 1
+}
+
+yaml_quote() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
+write_proxy_config() {
+  auth_quoted=$(yaml_quote "$AUTH_DIR")
+  token_quoted=$(yaml_quote "$LOCAL_TOKEN")
+  tmp="$CPA_CONFIG.tmp.$$"
+  umask 077
+  {
+    printf 'host: "127.0.0.1"\n'
+    printf 'port: %s\n\n' "$PORT"
+    printf 'remote-management:\n'
+    printf '  allow-remote: false\n'
+    printf '  secret-key: ""\n'
+    printf '  disable-control-panel: true\n\n'
+    printf "auth-dir: '%s'\n\n" "$auth_quoted"
+    printf 'api-keys:\n'
+    printf "  - '%s'\n\n" "$token_quoted"
+    printf 'debug: false\n'
+    printf 'commercial-mode: true\n'
+    printf 'request-log: false\n'
+    printf 'logging-to-file: false\n'
+    printf 'usage-statistics-enabled: false\n'
+  } >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$CPA_CONFIG"
+
+  printf 'Authorization: Bearer %s\n' "$LOCAL_TOKEN" >"$HEADER_FILE.tmp.$$"
+  chmod 600 "$HEADER_FILE.tmp.$$"
+  mv -f "$HEADER_FILE.tmp.$$" "$HEADER_FILE"
+}
+
+download_file() {
+  url=$1
+  destination=$2
+  curl --proto '=https' --tlsv1.2 -fL --retry 3 --retry-delay 1 -o "$destination" "$url"
+}
+
+download_cpa() {
+  [ -f "$LOCK_FILE" ] || die "missing dependency lock: $LOCK_FILE; reinstall Claudex"
+  target=$(target_for) || die "unsupported platform: $(uname -s)/$(uname -m)"
+  version=$(lock_get version || true)
+  base_url=$(lock_get base_url || true)
+  asset=$(lock_get "${target}_asset" || true)
+  expected=$(lock_get "${target}_sha256" || true)
+  [ -n "$version" ] && [ -n "$base_url" ] && [ -n "$asset" ] && [ -n "$expected" ] || die "invalid CLIProxyAPI dependency lock"
+
+  version_dir="$CPA_ROOT/$version"
+  candidate="$version_dir/cli-proxy-api"
+  binary_checksum_file="$version_dir/.binary-sha256"
+  if [ -x "$candidate" ] && [ -f "$binary_checksum_file" ]; then
+    expected_binary=$(tr -d '[:space:]' <"$binary_checksum_file")
+    actual_binary=$(checksum_file "$candidate" || true)
+    if [ -n "$expected_binary" ] && [ "$actual_binary" = "$expected_binary" ]; then
+      ln -sfn "$version" "$CPA_ROOT/current"
+      CPA_BIN="$CPA_ROOT/current/cli-proxy-api"
+      return 0
+    fi
+    warn "private CLIProxyAPI binary failed its local integrity check; downloading a clean copy"
+  fi
+
+  command_exists curl || die "curl is required"
+  command_exists tar || die "tar is required"
+  checksum_file /dev/null >/dev/null 2>&1 || die "shasum or sha256sum is required"
+
+  tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/claudex-cpa.XXXXXX") || die "cannot create temporary directory"
+  archive="$tmp_dir/$asset"
+  info "downloading CLIProxyAPI $version for $target"
+  if ! download_file "$base_url/$asset" "$archive"; then
+    rm -rf "$tmp_dir"
+    die "failed to download CLIProxyAPI"
+  fi
+  actual=$(checksum_file "$archive" || true)
+  if [ "$actual" != "$expected" ]; then
+    rm -rf "$tmp_dir"
+    die "CLIProxyAPI checksum mismatch"
+  fi
+
+  mkdir -p "$tmp_dir/unpack"
+  if ! tar -xzf "$archive" -C "$tmp_dir/unpack"; then
+    rm -rf "$tmp_dir"
+    die "failed to extract CLIProxyAPI"
+  fi
+  [ -f "$tmp_dir/unpack/cli-proxy-api" ] || {
+    rm -rf "$tmp_dir"
+    die "CLIProxyAPI archive did not contain cli-proxy-api"
+  }
+
+  stage="$CPA_ROOT/.${version}.tmp.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  cp "$tmp_dir/unpack/cli-proxy-api" "$stage/cli-proxy-api"
+  chmod 700 "$stage/cli-proxy-api"
+  checksum_file "$stage/cli-proxy-api" >"$stage/.binary-sha256"
+  chmod 600 "$stage/.binary-sha256"
+  previous_dir="$CPA_ROOT/.${version}.previous.$$"
+  rm -rf -- "$previous_dir"
+  if [ -e "$version_dir" ]; then
+    mv "$version_dir" "$previous_dir" || die "failed to stage the previous CLIProxyAPI version"
+  fi
+  if ! mv "$stage" "$version_dir"; then
+    [ ! -e "$previous_dir" ] || mv "$previous_dir" "$version_dir" || true
+    die "failed to install the verified CLIProxyAPI binary"
+  fi
+  rm -rf -- "$previous_dir"
+  ln -sfn "$version" "$CPA_ROOT/current"
+  CPA_BIN="$CPA_ROOT/current/cli-proxy-api"
+  rm -rf "$tmp_dir"
+}
+
+resolved_executable_path() {
+  executable=$1
+  executable_dir=$(cd "$(dirname "$executable")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "$executable_dir" "$(basename "$executable")"
+}
+
+process_start_identity() {
+  pid=$1
+  if [ -r "/proc/$pid/stat" ]; then
+    awk '{print $22}' "/proc/$pid/stat" 2>/dev/null
+  else
+    ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+  fi
+}
+
+process_matches_proxy() {
+  pid=$1
+  expected_executable=${2:-$(resolved_executable_path "$CPA_BIN" 2>/dev/null || true)}
+  expected_start=${3:-}
+  [ -n "$pid" ] || return 1
+  [ -n "$expected_executable" ] || return 1
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  actual_executable=""
+
+  if [ -L "/proc/$pid/exe" ]; then
+    actual_executable=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    actual_executable=${actual_executable% (deleted)}
+  elif command_exists lsof; then
+    actual_executable=$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  fi
+
+  [ -n "$actual_executable" ] && [ "$actual_executable" = "$expected_executable" ] || return 1
+  if [ -n "$expected_start" ]; then
+    actual_start=$(process_start_identity "$pid" || true)
+    [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ] || return 1
+  fi
+  return 0
+}
+
+owned_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  pid=$(sed -n '1p' "$PID_FILE" 2>/dev/null || true)
+  expected_executable=$(sed -n '2p' "$PID_FILE" 2>/dev/null || true)
+  expected_start=$(sed -n '3p' "$PID_FILE" 2>/dev/null || true)
+  case "$pid" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ -n "$expected_executable" ] && [ -n "$expected_start" ] || return 1
+  process_matches_proxy "$pid" "$expected_executable" "$expected_start" || return 1
+  printf '%s\n' "$pid"
+}
+
+models_response() {
+  load_settings || return 1
+  [ -f "$HEADER_FILE" ] || write_proxy_config
+  curl -fsS --connect-timeout 2 --max-time 10 -H "@$HEADER_FILE" "http://127.0.0.1:$PORT/v1/models" 2>/dev/null
+}
+
+health_ok() {
+  response=$(models_response) || return 1
+  printf '%s' "$response" | grep -q '"data"'
+}
+
+model_in_response() {
+  response=$1
+  wanted=$2
+  compact=$(printf '%s' "$response" | tr -d '[:space:]')
+  printf '%s' "$compact" | grep -Fq "\"id\":\"$wanted\""
+}
+
+list_gpt_models() {
+  printf '%s' "$1" |
+    tr -d '\n' |
+    sed 's/},{/}\n{/g' |
+    sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
+    grep '^gpt-' |
+    sort -u
+}
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  bytes=$(wc -c <"$LOG_FILE" | tr -d ' ')
+  if [ "${bytes:-0}" -gt 1048576 ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1"
+  fi
+}
+
+start_proxy() {
+  ensure_dirs
+  load_settings || die "Claudex is not configured; run 'claudex setup'"
+  [ -x "$CPA_BIN" ] || download_cpa
+  [ -f "$CPA_CONFIG" ] || write_proxy_config
+
+  if health_ok; then
+    return 0
+  fi
+
+  if pid=$(owned_pid 2>/dev/null); then
+    warn "proxy process $pid is running but unhealthy"
+    return 1
+  fi
+  rm -f "$PID_FILE"
+
+  if port_is_listening "$PORT"; then
+    die "port $PORT is occupied by another process; run 'claudex setup' to repair the configuration"
+  fi
+
+  rotate_log
+  umask 077
+  runtime_cpa=$(resolved_executable_path "$CPA_BIN") || die "cannot resolve private CLIProxyAPI executable"
+  nohup "$runtime_cpa" -config "$CPA_CONFIG" >>"$LOG_FILE" 2>&1 &
+  pid=$!
+  start_identity=$(process_start_identity "$pid" || true)
+  if [ -z "$start_identity" ]; then
+    kill "$pid" >/dev/null 2>&1 || true
+    die "could not record the proxy process identity"
+  fi
+  {
+    printf '%s\n' "$pid"
+    printf '%s\n' "$runtime_cpa"
+    printf '%s\n' "$start_identity"
+  } >"$PID_FILE"
+  chmod 600 "$PID_FILE" "$LOG_FILE" 2>/dev/null || true
+
+  attempts=0
+  while [ "$attempts" -lt 30 ]; do
+    if health_ok; then
+      return 0
+    fi
+    if ! process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+      rm -f "$PID_FILE"
+      warn "proxy exited during startup; see $LOG_FILE"
+      return 1
+    fi
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+    kill "$pid" >/dev/null 2>&1 || true
+    attempts=0
+    while kill -0 "$pid" >/dev/null 2>&1 && [ "$attempts" -lt 5 ]; do
+      sleep 1
+      attempts=$((attempts + 1))
+    done
+    if kill -0 "$pid" >/dev/null 2>&1; then
+      kill -KILL "$pid" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f "$PID_FILE"
+  warn "proxy did not become healthy within 30 seconds; see $LOG_FILE"
+  return 1
+}
+
+stop_proxy() {
+  load_settings >/dev/null 2>&1 || true
+  if ! pid=$(owned_pid 2>/dev/null); then
+    rm -f "$PID_FILE"
+    if health_ok 2>/dev/null; then
+      warn "a healthy proxy is listening on port $PORT, but Claudex does not own its PID; it was not stopped"
+      return 1
+    fi
+    info "proxy is not running"
+    return 0
+  fi
+
+  kill "$pid" >/dev/null 2>&1 || true
+  attempts=0
+  while kill -0 "$pid" >/dev/null 2>&1 && [ "$attempts" -lt 5 ]; do
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  if kill -0 "$pid" >/dev/null 2>&1; then
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+  fi
+  rm -f "$PID_FILE"
+  info "proxy stopped"
+}
+
+restart_command() {
+  stop_proxy || die "could not safely stop the existing proxy"
+  start_proxy
+  info "proxy restarted"
+}
+
+require_claude() {
+  if ! command_exists claude; then
+    printf '%s\n' "Claude Code is required: https://code.claude.com/docs/en/installation" >&2
+    printf '%s\n' "macOS/Linux: curl -fsSL https://claude.ai/install.sh | bash" >&2
+    return 1
+  fi
+}
+
+run_login() {
+  no_browser=${1:-false}
+  [ -x "$CPA_BIN" ] || die "CLIProxyAPI is not installed; run 'claudex setup'"
+  [ -f "$CPA_CONFIG" ] || die "Claudex is not configured; run 'claudex setup'"
+
+  stop_proxy >/dev/null 2>&1 || die "could not safely stop the existing proxy before login"
+  if port_is_listening "$OAUTH_CALLBACK_PORT"; then
+    die "OAuth callback port $OAUTH_CALLBACK_PORT is occupied; close the listener and retry"
+  fi
+
+  info "starting Codex OAuth; credentials stay in $AUTH_DIR"
+  if [ "$no_browser" = true ]; then
+    "$CPA_BIN" -config "$CPA_CONFIG" -codex-login -no-browser -oauth-callback-port "$OAUTH_CALLBACK_PORT"
+  else
+    "$CPA_BIN" -config "$CPA_CONFIG" -codex-login -oauth-callback-port "$OAUTH_CALLBACK_PORT"
+  fi
+}
+
+setup_command() {
+  selected_model="$DEFAULT_MODEL"
+  no_browser=false
+  skip_login=false
+  skip_verify=false
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --model)
+        [ "$#" -ge 2 ] || die "--model requires a value"
+        selected_model=$2
+        shift 2
+        ;;
+      --model=*)
+        selected_model=${1#--model=}
+        shift
+        ;;
+      --no-browser)
+        no_browser=true
+        shift
+        ;;
+      --skip-login)
+        skip_login=true
+        shift
+        ;;
+      --skip-verify)
+        skip_verify=true
+        shift
+        ;;
+      *) die "unknown setup option: $1" ;;
+    esac
+  done
+
+  validate_model "$selected_model" || die "invalid model name: $selected_model"
+  require_claude || exit 1
+  ensure_dirs
+
+  if load_settings; then
+    MODEL=$selected_model
+  else
+    PORT=$(find_free_port "$DEFAULT_PORT") || die "no free local port found in 8317-8399"
+    MODEL=$selected_model
+    LOCAL_TOKEN=$(random_token) || die "openssl or /dev/urandom is required to generate a local token"
+  fi
+
+  if ! health_ok 2>/dev/null && port_is_listening "$PORT"; then
+    PORT=$(find_free_port "$DEFAULT_PORT") || die "no free local port found in 8317-8399"
+  fi
+
+  save_settings
+  write_proxy_config
+  download_cpa
+
+  if [ "$skip_login" != true ]; then
+    run_login "$no_browser" || die "Codex OAuth failed"
+  fi
+
+  if [ "$skip_verify" = true ]; then
+    info "setup files are ready; login and model verification were skipped"
+    return 0
+  fi
+
+  start_proxy || die "CLIProxyAPI failed to start"
+  response=$(models_response) || die "could not query the model catalog"
+  if ! model_in_response "$response" "$MODEL"; then
+    warn "model '$MODEL' is not available; available GPT models:"
+    list_gpt_models "$response" >&2 || true
+    return 1
+  fi
+
+  info "setup complete; model '$MODEL' is available"
+}
+
+login_command() {
+  no_browser=false
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-browser) no_browser=true ;;
+      *) die "unknown login option: $1" ;;
+    esac
+    shift
+  done
+  ensure_dirs
+  load_settings || die "Claudex is not configured; run 'claudex setup'"
+  run_login "$no_browser" || die "Codex OAuth failed"
+  start_proxy || die "CLIProxyAPI failed to start after login"
+  response=$(models_response) || die "could not query the model catalog"
+  model_in_response "$response" "$MODEL" || die "configured model '$MODEL' is unavailable"
+  info "login complete"
+}
+
+status_command() {
+  if ! load_settings; then
+    info "not configured"
+    return 1
+  fi
+  if health_ok; then
+    if pid=$(owned_pid 2>/dev/null); then
+      info "running (pid $pid, http://127.0.0.1:$PORT, model $MODEL)"
+    else
+      info "healthy on http://127.0.0.1:$PORT (PID not owned by this session)"
+    fi
+    return 0
+  fi
+  if pid=$(owned_pid 2>/dev/null); then
+    info "unhealthy (pid $pid, port $PORT)"
+  else
+    info "stopped (port $PORT, model $MODEL)"
+  fi
+  return 1
+}
+
+file_mode() {
+  file=$1
+  if stat -f '%Lp' "$file" >/dev/null 2>&1; then
+    stat -f '%Lp' "$file"
+  else
+    stat -c '%a' "$file" 2>/dev/null
+  fi
+}
+
+doctor_command() {
+  failed=0
+  printf 'Claudex %s doctor\n' "$CLAUDEX_VERSION"
+
+  if command_exists claude; then
+    printf '  [ok] Claude Code: %s\n' "$(claude --version 2>/dev/null | head -1)"
+  else
+    printf '  [fail] Claude Code missing: https://code.claude.com/docs/en/installation\n'
+    failed=1
+  fi
+
+  if command_exists codex; then
+    printf '  [ok] Codex CLI: %s\n' "$(codex --version 2>/dev/null | head -1)"
+  else
+    printf '  [warn] Codex CLI missing (OAuth can still work): https://github.com/openai/codex\n'
+  fi
+
+  for dependency in curl tar; do
+    if command_exists "$dependency"; then
+      printf '  [ok] %s\n' "$dependency"
+    else
+      printf '  [fail] %s missing\n' "$dependency"
+      failed=1
+    fi
+  done
+
+  if ! load_settings; then
+    printf '  [fail] configuration missing; run claudex setup\n'
+    return 1
+  fi
+
+  printf '  [ok] configuration: port %s, model %s\n' "$PORT" "$MODEL"
+  for sensitive in "$SETTINGS_FILE" "$CPA_CONFIG" "$HEADER_FILE"; do
+    if [ -f "$sensitive" ]; then
+      mode=$(file_mode "$sensitive" || true)
+      if [ "$mode" = 600 ]; then
+        printf '  [ok] permissions %s: 600\n' "$(basename "$sensitive")"
+      else
+        printf '  [fail] permissions %s: %s (expected 600)\n' "$(basename "$sensitive")" "${mode:-unknown}"
+        failed=1
+      fi
+    else
+      printf '  [fail] missing %s\n' "$(basename "$sensitive")"
+      failed=1
+    fi
+  done
+
+  binary_checksum_file="$(dirname "$CPA_BIN")/.binary-sha256"
+  if [ -x "$CPA_BIN" ] && [ -f "$binary_checksum_file" ] &&
+    [ "$(checksum_file "$CPA_BIN" || true)" = "$(tr -d '[:space:]' <"$binary_checksum_file")" ]; then
+    printf '  [ok] CLIProxyAPI %s\n' "$(lock_get version || printf unknown)"
+  else
+    printf '  [fail] private CLIProxyAPI binary missing or failed integrity check\n'
+    failed=1
+  fi
+
+  if health_ok; then
+    response=$(models_response || true)
+    if model_in_response "$response" "$MODEL"; then
+      printf '  [ok] proxy healthy; model %s available\n' "$MODEL"
+    else
+      printf '  [fail] proxy healthy; model %s unavailable\n' "$MODEL"
+      failed=1
+    fi
+  else
+    printf '  [fail] proxy is not healthy\n'
+    failed=1
+  fi
+
+  return "$failed"
+}
+
+release_checksum_matches() {
+  sums=$1
+  file=$2
+  name=$(basename "$file")
+  expected=$(awk -v wanted="$name" '$2 == wanted || $2 == "*" wanted { print $1; exit }' "$sums")
+  [ -n "$expected" ] || return 1
+  actual=$(checksum_file "$file" || true)
+  [ "$actual" = "$expected" ]
+}
+
+update_command() {
+  ensure_dirs
+  if ! load_settings; then
+    MODEL=$DEFAULT_MODEL
+  fi
+  tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/claudex-update.XXXXXX") || die "cannot create temporary directory"
+  latest_base="https://github.com/$CLAUDEX_REPOSITORY/releases/latest/download"
+  info "checking for updates"
+  download_file "$latest_base/VERSION" "$tmp_dir/VERSION" || {
+    rm -rf "$tmp_dir"
+    die "failed to fetch the latest version"
+  }
+  latest=$(tr -d '[:space:]' <"$tmp_dir/VERSION")
+  validate_version "$latest" || {
+    rm -rf "$tmp_dir"
+    die "release returned an invalid version"
+  }
+  if [ "$latest" = "$CLAUDEX_VERSION" ]; then
+    rm -rf "$tmp_dir"
+    info "already up to date ($CLAUDEX_VERSION)"
+    return 0
+  fi
+
+  release_base="https://github.com/$CLAUDEX_REPOSITORY/releases/download/v$latest"
+
+  download_file "$release_base/install.sh" "$tmp_dir/install.sh" || die "failed to download update installer"
+  download_file "$release_base/SHA256SUMS" "$tmp_dir/SHA256SUMS" || die "failed to download update checksums"
+  release_checksum_matches "$tmp_dir/SHA256SUMS" "$tmp_dir/install.sh" || die "update installer checksum mismatch"
+  release_checksum_matches "$tmp_dir/SHA256SUMS" "$tmp_dir/VERSION" || die "update version checksum mismatch"
+
+  mkdir -p "$ROLLBACK_DIR"
+  rollback_stage="$ROLLBACK_DIR/.current.tmp.$$"
+  rm -rf -- "$rollback_stage"
+  mkdir -p "$rollback_stage/bin" "$rollback_stage/deps"
+  cp "$BIN_DIR/claudex" "$rollback_stage/bin/claudex"
+  cp "$LOCK_FILE" "$rollback_stage/deps/cliproxyapi.lock"
+  printf '%s\n' "$CLAUDEX_VERSION" >"$rollback_stage/VERSION"
+  chmod -R go-rwx "$rollback_stage"
+  rollback_previous="$ROLLBACK_DIR/.current.previous.$$"
+  rm -rf -- "$rollback_previous"
+  if [ -e "$ROLLBACK_DIR/current" ]; then
+    mv "$ROLLBACK_DIR/current" "$rollback_previous"
+  fi
+  if ! mv "$rollback_stage" "$ROLLBACK_DIR/current"; then
+    [ ! -e "$rollback_previous" ] || mv "$rollback_previous" "$ROLLBACK_DIR/current" || true
+    die "failed to stage the rollback snapshot"
+  fi
+  rm -rf -- "$rollback_previous"
+
+  was_running=false
+  health_ok && was_running=true
+  if [ "$was_running" = true ]; then
+    stop_proxy || {
+      rm -rf "$tmp_dir"
+      die "could not stop the owned proxy before updating"
+    }
+  fi
+  if ! CLAUDEX_INSTALL_ONLY=1 bash "$tmp_dir/install.sh"; then
+    warn "update installation failed; restoring the previous version"
+    rollback_command
+    rm -rf "$tmp_dir"
+    die "update installation failed; the previous version was restored"
+  fi
+  rm -rf "$tmp_dir"
+
+  if ! "$BIN_DIR/claudex" setup --model "$MODEL" --skip-login; then
+    warn "updated version failed its health check; rolling back"
+    "$BIN_DIR/claudex" rollback
+    return 1
+  fi
+  if [ "$was_running" != true ]; then
+    "$BIN_DIR/claudex" stop || {
+      warn "updated version is healthy, but its proxy could not be returned to the stopped state"
+      return 1
+    }
+  fi
+  info "updated to Claudex $latest"
+}
+
+rollback_command() {
+  load_settings >/dev/null 2>&1 || MODEL=$DEFAULT_MODEL
+  backup="$ROLLBACK_DIR/current"
+  [ -f "$backup/bin/claudex" ] && [ -f "$backup/deps/cliproxyapi.lock" ] || die "no rollback version is available"
+  previous=$(tr -d '[:space:]' <"$backup/VERSION" 2>/dev/null || printf unknown)
+  stop_proxy >/dev/null 2>&1 || die "could not safely stop the existing proxy before rollback"
+  cp "$backup/bin/claudex" "$BIN_DIR/claudex.tmp.$$"
+  chmod 755 "$BIN_DIR/claudex.tmp.$$"
+  mv -f "$BIN_DIR/claudex.tmp.$$" "$BIN_DIR/claudex"
+  cp "$backup/deps/cliproxyapi.lock" "$LOCK_FILE.tmp.$$"
+  chmod 600 "$LOCK_FILE.tmp.$$"
+  mv -f "$LOCK_FILE.tmp.$$" "$LOCK_FILE"
+  printf '%s\n' "$previous" >"$DATA_DIR/VERSION.tmp.$$"
+  chmod 600 "$DATA_DIR/VERSION.tmp.$$"
+  mv -f "$DATA_DIR/VERSION.tmp.$$" "$DATA_DIR/VERSION"
+  info "rolled back to Claudex $previous"
+  if find "$AUTH_DIR" -type f -name '*.json' -print -quit 2>/dev/null | grep -q .; then
+    "$BIN_DIR/claudex" setup --model "$MODEL" --skip-login || warn "rollback installed, but proxy health verification failed"
+  fi
+}
+
+remove_path_block() {
+  marker_start='# >>> claudex >>>'
+  marker_end='# <<< claudex <<<'
+  record="$DATA_DIR/shell-rc"
+  [ -f "$record" ] || return 0
+  rc=$(sed -n '1p' "$record")
+  case "$rc" in
+    "$HOME"/*) ;;
+    *)
+      warn "recorded shell configuration is outside HOME; it was not changed"
+      return 0
+      ;;
+  esac
+  [ -f "$rc" ] || return 0
+  grep -Fq "$marker_start" "$rc" || return 0
+
+  if ! awk '
+    $0 == "# >>> claudex >>>" { starts++; if (inside) invalid=1; inside=1; next }
+    $0 == "# <<< claudex <<<" { ends++; if (!inside) invalid=1; inside=0; next }
+    END { exit !(!invalid && !inside && starts == 1 && ends == 1) }
+  ' "$rc"; then
+    warn "shell configuration has an incomplete Claudex PATH block; it was not changed: $rc"
+    return 0
+  fi
+
+  tmp="$rc.claudex.tmp.$$"
+  awk -v start="$marker_start" -v end="$marker_end" '
+    $0 == start { skipping=1; next }
+    $0 == end { skipping=0; next }
+    !skipping { print }
+  ' "$rc" >"$tmp"
+  chmod "$(file_mode "$rc")" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$rc"
+}
+
+uninstall_command() {
+  keep_auth=false
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --keep-auth) keep_auth=true ;;
+      *) die "unknown uninstall option: $1" ;;
+    esac
+    shift
+  done
+
+  for managed in "$CONFIG_DIR" "$DATA_DIR" "$STATE_DIR"; do
+    [ ! -e "$managed" ] || directory_is_owned "$managed" || die "refusing to uninstall from unmanaged directory: $managed"
+  done
+
+  stop_proxy >/dev/null 2>&1 || die "could not safely stop the existing proxy; uninstall was cancelled"
+  saved_auth=""
+  if [ "$keep_auth" = true ] && [ -d "$AUTH_DIR" ]; then
+    saved_auth=$(mktemp -d "/tmp/claudex-auth.XXXXXX") || die "cannot preserve auth directory"
+    case "$saved_auth/" in
+      "$CONFIG_DIR/"* | "$DATA_DIR/"* | "$STATE_DIR/"*)
+        rm -rf -- "$saved_auth"
+        die "temporary auth backup would be inside a managed directory"
+        ;;
+    esac
+    if ! cp -Rp "$AUTH_DIR/." "$saved_auth/"; then
+      rm -rf -- "$saved_auth"
+      die "failed to preserve OAuth data; uninstall was cancelled"
+    fi
+    original_count=$(find "$AUTH_DIR" \( -type f -o -type l \) | wc -l | tr -d ' ')
+    backup_count=$(find "$saved_auth" \( -type f -o -type l \) | wc -l | tr -d ' ')
+    if [ "$original_count" != "$backup_count" ]; then
+      rm -rf -- "$saved_auth"
+      die "OAuth backup verification failed; uninstall was cancelled"
+    fi
+  fi
+
+  remove_path_block
+  release_lock
+  safe_remove_owned_dir "$CONFIG_DIR"
+  safe_remove_owned_dir "$DATA_DIR"
+  safe_remove_owned_dir "$STATE_DIR"
+  rm -f "$BIN_DIR/claudex"
+
+  if [ -n "$saved_auth" ]; then
+    mark_owned_dir "$DATA_DIR"
+    mkdir -p "$AUTH_DIR"
+    chmod 700 "$AUTH_DIR" 2>/dev/null || true
+    if ! cp -Rp "$saved_auth/." "$AUTH_DIR/"; then
+      warn "OAuth restore failed; the verified backup remains at $saved_auth"
+      return 1
+    fi
+    chmod -R go-rwx "$AUTH_DIR"
+    restored_count=$(find "$AUTH_DIR" \( -type f -o -type l \) | wc -l | tr -d ' ')
+    if [ "$restored_count" != "$backup_count" ]; then
+      warn "OAuth restore verification failed; the verified backup remains at $saved_auth"
+      return 1
+    fi
+    rm -rf -- "$saved_auth"
+    info "uninstalled; OAuth data was preserved in $AUTH_DIR"
+  else
+    info "uninstalled Claudex and its private OAuth data"
+  fi
+}
+
+effective_model_from_args() {
+  fallback=$1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --model)
+        [ "$#" -ge 2 ] || return 1
+        printf '%s\n' "$2"
+        return 0
+        ;;
+      --model=*)
+        printf '%s\n' "${1#--model=}"
+        return 0
+        ;;
+    esac
+    shift
+  done
+  printf '%s\n' "$fallback"
+}
+
+args_have_model() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --model | --model=*) return 0 ;;
+    esac
+    shift
+  done
+  return 1
+}
+
+launch_claude() {
+  require_claude || exit 1
+  load_settings || die "Claudex is not configured; run 'claudex setup'"
+  run_locked start_proxy || die "CLIProxyAPI is unavailable"
+
+  effective_model=$(effective_model_from_args "$MODEL" "$@") || die "--model requires a value"
+  validate_model "$effective_model" || die "invalid model name: $effective_model"
+  response=$(models_response) || die "could not query the model catalog"
+  model_in_response "$response" "$effective_model" || die "model '$effective_model' is unavailable"
+
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+  export ANTHROPIC_AUTH_TOKEN="$LOCAL_TOKEN"
+  export ANTHROPIC_MODEL="$effective_model"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$effective_model"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$effective_model"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$effective_model"
+  export CLAUDE_CODE_SUBAGENT_MODEL="$effective_model"
+
+  if args_have_model "$@"; then
+    exec claude "$@"
+  else
+    exec claude --model "$effective_model" "$@"
+  fi
+}
+
+version_command() {
+  cpa_version=$(lock_get version 2>/dev/null || printf 'not installed')
+  printf 'claudex %s\n' "$CLAUDEX_VERSION"
+  printf 'CLIProxyAPI %s\n' "$cpa_version"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  claudex [Claude Code arguments...]
+  claudex -- [Claude Code arguments...]
+  claudex setup [--model MODEL] [--no-browser]
+  claudex login [--no-browser]
+  claudex doctor
+  claudex start|stop|restart|status
+  claudex update|rollback
+  claudex uninstall [--keep-auth]
+  claudex version
+EOF
+}
+
+main() {
+  command=${1:-}
+  case "$command" in
+    setup)
+      shift
+      run_locked setup_command "$@"
+      ;;
+    login)
+      shift
+      run_locked login_command "$@"
+      ;;
+    doctor)
+      shift
+      [ "$#" -eq 0 ] || die "doctor accepts no arguments"
+      doctor_command
+      ;;
+    start)
+      shift
+      [ "$#" -eq 0 ] || die "start accepts no arguments"
+      run_locked start_proxy && info "proxy started"
+      ;;
+    stop)
+      shift
+      [ "$#" -eq 0 ] || die "stop accepts no arguments"
+      run_locked stop_proxy
+      ;;
+    restart)
+      shift
+      [ "$#" -eq 0 ] || die "restart accepts no arguments"
+      run_locked restart_command
+      ;;
+    status)
+      shift
+      [ "$#" -eq 0 ] || die "status accepts no arguments"
+      status_command
+      ;;
+    update)
+      shift
+      [ "$#" -eq 0 ] || die "update accepts no arguments"
+      run_locked update_command
+      ;;
+    rollback)
+      shift
+      [ "$#" -eq 0 ] || die "rollback accepts no arguments"
+      run_locked rollback_command
+      ;;
+    uninstall)
+      shift
+      run_locked uninstall_command "$@"
+      ;;
+    version | --version)
+      shift
+      [ "$#" -eq 0 ] || die "version accepts no arguments"
+      version_command
+      ;;
+    help | --help | -h) usage ;;
+    --)
+      shift
+      launch_claude "$@"
+      ;;
+    *) launch_claude "$@" ;;
+  esac
+}
+
+validate_managed_paths
+
+if [ "${CLAUDEX_TEST_MODE:-}" = source ]; then
+  return 0 2>/dev/null
+fi
+
+main "$@"

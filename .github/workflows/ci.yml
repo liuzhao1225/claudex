@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install shfmt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shfmt
+
+      - name: Validate Shell
+        run: |
+          bash -n install.sh bin/claudex scripts/*.sh
+          shellcheck install.sh bin/claudex scripts/*.sh
+          shfmt -d -i 2 -ci install.sh bin/claudex scripts/*.sh
+
+      - name: Validate version constants
+        run: |
+          version=$(tr -d '[:space:]' < VERSION)
+          grep -Fq "CLAUDEX_VERSION=\"$version\"" install.sh
+          grep -Fq "CLAUDEX_VERSION=\"$version\"" bin/claudex
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15
+          - macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install Bats
+        id: bats
+        uses: bats-core/bats-action@77d6fb60505b4d0d1d73e48bd035b55074bbfb43 # v4.0.0
+        with:
+          bats-version: 1.13.0
+          support-install: false
+          assert-install: false
+          detik-install: false
+          file-install: false
+          github-token: ${{ github.token }}
+
+      - name: Run tests
+        env:
+          TERM: xterm
+        run: bats tests
+
+  dependency-lock:
+    name: dependency lock
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify pinned CLIProxyAPI assets
+        run: ./scripts/verify-dependency-lock.sh

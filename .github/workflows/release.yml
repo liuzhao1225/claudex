@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: release
+    needs: ci
+    if: github.actor == 'liuzhao1225'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(tr -d '[:space:]' < VERSION)" = "${tag#v}"
+
+          git fetch origin main
+          commit=$(git rev-list -n 1 "$tag")
+          git merge-base --is-ancestor "$commit" origin/main
+
+      - name: Package release
+        run: ./scripts/package.sh "$GITHUB_REF_NAME" dist
+
+      - name: Attest release assets
+        uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763 # v4.1.1
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Publish immutable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
+              gh release delete "$GITHUB_REF_NAME" --yes
+            else
+              echo "A published release already exists for $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+          fi
+
+          gh release create "$GITHUB_REF_NAME" \
+            dist/install.sh \
+            "dist/claudex-$GITHUB_REF_NAME.tar.gz" \
+            dist/SHA256SUMS \
+            dist/VERSION \
+            --verify-tag \
+            --generate-notes \
+            --latest
+
+          gh release verify "$GITHUB_REF_NAME"
