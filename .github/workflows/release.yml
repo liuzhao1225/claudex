@@ -59,22 +59,51 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
+          published=false
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
               gh release delete "$GITHUB_REF_NAME" --yes
             else
-              echo "A published release already exists for $GITHUB_REF_NAME" >&2
-              exit 1
+              published=true
             fi
           fi
 
-          gh release create "$GITHUB_REF_NAME" \
-            dist/install.sh \
-            "dist/claudex-$GITHUB_REF_NAME.tar.gz" \
-            dist/SHA256SUMS \
-            dist/VERSION \
-            --verify-tag \
-            --generate-notes \
-            --latest
+          if [ "$published" = false ]; then
+            gh release create "$GITHUB_REF_NAME" \
+              dist/install.sh \
+              "dist/claudex-$GITHUB_REF_NAME.tar.gz" \
+              dist/SHA256SUMS \
+              dist/VERSION \
+              --verify-tag \
+              --generate-notes \
+              --latest
+          else
+            expected_assets=$(printf '%s\n' \
+              "claudex-$GITHUB_REF_NAME.tar.gz" \
+              install.sh \
+              SHA256SUMS \
+              VERSION | sort)
+            actual_assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | sort)
+            test "$actual_assets" = "$expected_assets"
 
-          gh release verify "$GITHUB_REF_NAME"
+            mkdir existing-release
+            gh release download "$GITHUB_REF_NAME" --dir existing-release
+            cmp dist/SHA256SUMS existing-release/SHA256SUMS
+            (
+              cd existing-release
+              sha256sum -c SHA256SUMS
+            )
+          fi
+
+          attempt=1
+          until gh release verify "$GITHUB_REF_NAME"; do
+            if [ "$attempt" -ge 10 ]; then
+              echo "Immutable release verification did not become available" >&2
+              exit 1
+            fi
+            echo "Immutable release verification is not available yet; retrying ($attempt/10)"
+            sleep 3
+            attempt=$((attempt + 1))
+          done
