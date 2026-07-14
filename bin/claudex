@@ -5,11 +5,12 @@
 
 set -euo pipefail
 
-CLAUDEX_VERSION="0.1.0"
+CLAUDEX_VERSION="0.1.1"
 CLAUDEX_REPOSITORY="liuzhao1225/claudex"
 DEFAULT_MODEL="gpt-5.6-sol"
 DEFAULT_PORT="8317"
 OAUTH_CALLBACK_PORT="1455"
+MODEL_READY_ATTEMPTS="15"
 
 : "${HOME:?HOME must be set}"
 
@@ -431,7 +432,26 @@ process_start_identity() {
   if [ -r "/proc/$pid/stat" ]; then
     awk '{print $22}' "/proc/$pid/stat" 2>/dev/null
   else
-    ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+    LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+  fi
+}
+
+write_pid_file() {
+  pid=$1
+  executable=$2
+  start_identity=$3
+  tmp="$PID_FILE.tmp.$$"
+  if ! {
+    printf '%s\n' "$pid"
+    printf '%s\n' "$executable"
+    printf '%s\n' "$start_identity"
+  } >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! chmod 600 "$tmp" || ! mv -f "$tmp" "$PID_FILE"; then
+    rm -f "$tmp"
+    return 1
   fi
 }
 
@@ -468,7 +488,17 @@ owned_pid() {
     '' | *[!0-9]*) return 1 ;;
   esac
   [ -n "$expected_executable" ] && [ -n "$expected_start" ] || return 1
-  process_matches_proxy "$pid" "$expected_executable" "$expected_start" || return 1
+  if ! process_matches_proxy "$pid" "$expected_executable" "$expected_start"; then
+    # v0.1.0 stored macOS lstart using the caller's locale. Safely migrate a
+    # healthy proxy only after the exact private executable path still matches.
+    process_matches_proxy "$pid" "$expected_executable" "" || return 1
+    # Return a distinct status so callers preserve a live legacy PID when the
+    # authenticated health check is only temporarily unavailable.
+    health_ok || return 2
+    expected_start=$(process_start_identity "$pid" || true)
+    [ -n "$expected_start" ] || return 2
+    write_pid_file "$pid" "$expected_executable" "$expected_start" || return 2
+  fi
   printf '%s\n' "$pid"
 }
 
@@ -488,6 +518,33 @@ model_in_response() {
   wanted=$2
   compact=$(printf '%s' "$response" | tr -d '[:space:]')
   printf '%s' "$compact" | grep -Fq "\"id\":\"$wanted\""
+}
+
+wait_for_model() {
+  wanted=$1
+  max_attempts=${2:-$MODEL_READY_ATTEMPTS}
+  attempt=0
+  last_response=""
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    candidate=""
+    if candidate=$(models_response 2>/dev/null) &&
+      [ -n "$candidate" ] &&
+      printf '%s' "$candidate" | grep -q '"data"[[:space:]]*:'; then
+      last_response=$candidate
+      if model_in_response "$candidate" "$wanted"; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    fi
+    if [ "$attempt" -eq 0 ]; then
+      info "waiting up to $max_attempts catalog checks for model '$wanted'" >&2
+    fi
+    attempt=$((attempt + 1))
+    [ "$attempt" -ge "$max_attempts" ] || sleep 1
+  done
+  printf '%s' "$last_response"
+  [ -n "$last_response" ] && return 1
+  return 2
 }
 
 list_gpt_models() {
@@ -517,10 +574,18 @@ start_proxy() {
     return 0
   fi
 
-  if pid=$(owned_pid 2>/dev/null); then
-    warn "proxy process $pid is running but unhealthy"
-    return 1
-  fi
+  pid_status=0
+  pid=$(owned_pid 2>/dev/null) || pid_status=$?
+  case "$pid_status" in
+    0)
+      warn "proxy process $pid is running but unhealthy"
+      return 1
+      ;;
+    2)
+      warn "the private proxy process is running, but its v0.1.0 PID identity cannot be safely migrated while health checks fail; the PID file was preserved"
+      return 1
+      ;;
+  esac
   rm -f "$PID_FILE"
 
   if port_is_listening "$PORT"; then
@@ -537,12 +602,22 @@ start_proxy() {
     kill "$pid" >/dev/null 2>&1 || true
     die "could not record the proxy process identity"
   fi
-  {
-    printf '%s\n' "$pid"
-    printf '%s\n' "$runtime_cpa"
-    printf '%s\n' "$start_identity"
-  } >"$PID_FILE"
-  chmod 600 "$PID_FILE" "$LOG_FILE" 2>/dev/null || true
+  if ! write_pid_file "$pid" "$runtime_cpa" "$start_identity"; then
+    if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+      kill "$pid" >/dev/null 2>&1 || true
+      attempts=0
+      while kill -0 "$pid" >/dev/null 2>&1 && [ "$attempts" -lt 5 ]; do
+        sleep 1
+        attempts=$((attempts + 1))
+      done
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
+      fi
+    fi
+    warn "could not record the proxy process identity; the new process was terminated"
+    return 1
+  fi
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
 
   attempts=0
   while [ "$attempts" -lt 30 ]; do
@@ -575,7 +650,13 @@ start_proxy() {
 
 stop_proxy() {
   load_settings >/dev/null 2>&1 || true
-  if ! pid=$(owned_pid 2>/dev/null); then
+  pid_status=0
+  pid=$(owned_pid 2>/dev/null) || pid_status=$?
+  if [ "$pid_status" -eq 2 ]; then
+    warn "the private proxy process is running, but its v0.1.0 PID identity cannot be safely migrated while health checks fail; it was not stopped and the PID file was preserved"
+    return 1
+  fi
+  if [ "$pid_status" -ne 0 ]; then
     rm -f "$PID_FILE"
     if health_ok 2>/dev/null; then
       warn "a healthy proxy is listening on port $PORT, but Claudex does not own its PID; it was not stopped"
@@ -693,8 +774,11 @@ setup_command() {
   fi
 
   start_proxy || die "CLIProxyAPI failed to start"
-  response=$(models_response) || die "could not query the model catalog"
-  if ! model_in_response "$response" "$MODEL"; then
+  if response=$(wait_for_model "$MODEL"); then
+    :
+  else
+    model_status=$?
+    [ "$model_status" -ne 2 ] || die "could not query the model catalog"
     warn "model '$MODEL' is not available; available GPT models:"
     list_gpt_models "$response" >&2 || true
     return 1
@@ -716,8 +800,15 @@ login_command() {
   load_settings || die "Claudex is not configured; run 'claudex setup'"
   run_login "$no_browser" || die "Codex OAuth failed"
   start_proxy || die "CLIProxyAPI failed to start after login"
-  response=$(models_response) || die "could not query the model catalog"
-  model_in_response "$response" "$MODEL" || die "configured model '$MODEL' is unavailable"
+  if response=$(wait_for_model "$MODEL"); then
+    :
+  else
+    model_status=$?
+    [ "$model_status" -ne 2 ] || die "could not query the model catalog"
+    warn "configured model '$MODEL' is unavailable; available GPT models:"
+    list_gpt_models "$response" >&2 || true
+    return 1
+  fi
   info "login complete"
 }
 
@@ -727,18 +818,22 @@ status_command() {
     return 1
   fi
   if health_ok; then
-    if pid=$(owned_pid 2>/dev/null); then
-      info "running (pid $pid, http://127.0.0.1:$PORT, model $MODEL)"
-    else
-      info "healthy on http://127.0.0.1:$PORT (PID not owned by this session)"
-    fi
+    pid_status=0
+    pid=$(owned_pid 2>/dev/null) || pid_status=$?
+    case "$pid_status" in
+      0) info "running (pid $pid, http://127.0.0.1:$PORT, model $MODEL)" ;;
+      2) info "healthy on http://127.0.0.1:$PORT (live private process, legacy PID identity not migrated)" ;;
+      *) info "healthy on http://127.0.0.1:$PORT (PID not owned by this session)" ;;
+    esac
     return 0
   fi
-  if pid=$(owned_pid 2>/dev/null); then
-    info "unhealthy (pid $pid, port $PORT)"
-  else
-    info "stopped (port $PORT, model $MODEL)"
-  fi
+  pid_status=0
+  pid=$(owned_pid 2>/dev/null) || pid_status=$?
+  case "$pid_status" in
+    0) info "unhealthy (pid $pid, port $PORT)" ;;
+    2) info "unhealthy (live private process, legacy PID identity not migrated; port $PORT)" ;;
+    *) info "stopped (port $PORT, model $MODEL)" ;;
+  esac
   return 1
 }
 
@@ -1071,8 +1166,10 @@ launch_claude() {
 
   effective_model=$(effective_model_from_args "$MODEL" "$@") || die "--model requires a value"
   validate_model "$effective_model" || die "invalid model name: $effective_model"
-  response=$(models_response) || die "could not query the model catalog"
-  model_in_response "$response" "$effective_model" || die "model '$effective_model' is unavailable"
+  model_status=0
+  wait_for_model "$effective_model" >/dev/null || model_status=$?
+  [ "$model_status" -ne 2 ] || die "could not query the model catalog"
+  [ "$model_status" -eq 0 ] || die "model '$effective_model' is unavailable"
 
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
   export ANTHROPIC_AUTH_TOKEN="$LOCAL_TOKEN"

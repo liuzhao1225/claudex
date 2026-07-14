@@ -103,7 +103,7 @@ Claudex 只给当前 `claude` 子进程临时设置已实际验证的 gateway、
 一行命令属于便捷 bootstrap。希望先验证不可变 Release 和构建证明时，可以执行：
 
 ```bash
-version=v0.1.0
+version=v0.1.1
 
 gh release download "$version" \
   --repo liuzhao1225/claudex \
@@ -167,7 +167,7 @@ shellcheck install.sh bin/claudex scripts/*.sh
 shfmt -d -i 2 -ci install.sh bin/claudex scripts/*.sh
 bats tests
 ./scripts/verify-dependency-lock.sh
-./scripts/package.sh v0.1.0 dist
+./scripts/package.sh v0.1.1 dist
 ```
 
 安全问题请阅读 [SECURITY.md](SECURITY.md)。项目采用 [MIT License](LICENSE)。
