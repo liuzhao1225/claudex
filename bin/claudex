@@ -75,8 +75,9 @@ validate_managed_paths() {
   validate_managed_path "configuration directory" "$CONFIG_DIR"
   validate_managed_path "data directory" "$DATA_DIR"
   validate_managed_path "state directory" "$STATE_DIR"
-  [ "$CONFIG_DIR" != "$DATA_DIR" ] && [ "$CONFIG_DIR" != "$STATE_DIR" ] && [ "$DATA_DIR" != "$STATE_DIR" ] ||
+  if [ "$CONFIG_DIR" = "$DATA_DIR" ] || [ "$CONFIG_DIR" = "$STATE_DIR" ] || [ "$DATA_DIR" = "$STATE_DIR" ]; then
     die "configuration, data, and state directories must be distinct"
+  fi
   case "$CONFIG_DIR/" in "$DATA_DIR/"* | "$STATE_DIR/"*) die "managed directories must not overlap" ;; esac
   case "$DATA_DIR/" in "$CONFIG_DIR/"* | "$STATE_DIR/"*) die "managed directories must not overlap" ;; esac
   case "$STATE_DIR/" in "$CONFIG_DIR/"* | "$DATA_DIR/"*) die "managed directories must not overlap" ;; esac
@@ -258,8 +259,8 @@ random_token() {
 }
 
 target_for() {
-  os=${1:-$(uname -s)}
-  arch=${2:-$(uname -m)}
+  os=$1
+  arch=$2
 
   case "$os" in
     Darwin) os=darwin ;;
@@ -347,12 +348,14 @@ download_file() {
 
 download_cpa() {
   [ -f "$LOCK_FILE" ] || die "missing dependency lock: $LOCK_FILE; reinstall Claudex"
-  target=$(target_for) || die "unsupported platform: $(uname -s)/$(uname -m)"
+  target=$(target_for "$(uname -s)" "$(uname -m)") || die "unsupported platform: $(uname -s)/$(uname -m)"
   version=$(lock_get version || true)
   base_url=$(lock_get base_url || true)
   asset=$(lock_get "${target}_asset" || true)
   expected=$(lock_get "${target}_sha256" || true)
-  [ -n "$version" ] && [ -n "$base_url" ] && [ -n "$asset" ] && [ -n "$expected" ] || die "invalid CLIProxyAPI dependency lock"
+  if [ -z "$version" ] || [ -z "$base_url" ] || [ -z "$asset" ] || [ -z "$expected" ]; then
+    die "invalid CLIProxyAPI dependency lock"
+  fi
 
   version_dir="$CPA_ROOT/$version"
   candidate="$version_dir/cli-proxy-api"
@@ -912,7 +915,9 @@ update_command() {
 rollback_command() {
   load_settings >/dev/null 2>&1 || MODEL=$DEFAULT_MODEL
   backup="$ROLLBACK_DIR/current"
-  [ -f "$backup/bin/claudex" ] && [ -f "$backup/deps/cliproxyapi.lock" ] || die "no rollback version is available"
+  if [ ! -f "$backup/bin/claudex" ] || [ ! -f "$backup/deps/cliproxyapi.lock" ]; then
+    die "no rollback version is available"
+  fi
   previous=$(tr -d '[:space:]' <"$backup/VERSION" 2>/dev/null || printf unknown)
   stop_proxy >/dev/null 2>&1 || die "could not safely stop the existing proxy before rollback"
   cp "$backup/bin/claudex" "$BIN_DIR/claudex.tmp.$$"

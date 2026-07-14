@@ -38,7 +38,9 @@ for target in darwin_aarch64 darwin_amd64 linux_aarch64 linux_amd64; do
     exit 1
   fi
 
-  if ! tar -tzf "$destination" | grep -qx 'cli-proxy-api'; then
+  archive_listing="$tmp_dir/$target.contents"
+  tar -tzf "$destination" >"$archive_listing"
+  if ! grep -qx 'cli-proxy-api' "$archive_listing"; then
     printf '%s does not contain cli-proxy-api at the archive root\n' "$asset" >&2
     exit 1
   fi
