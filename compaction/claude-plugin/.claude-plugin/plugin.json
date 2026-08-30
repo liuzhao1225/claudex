@@ -1,0 +1,5 @@
+{
+  "name": "claudex-compaction",
+  "version": "0.2.0",
+  "description": "Codex server compaction bridge for Claudex"
+}

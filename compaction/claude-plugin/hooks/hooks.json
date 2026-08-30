@@ -1,0 +1,27 @@
+{
+  "description": "Use Codex server compaction while preserving Claude Code fallback compaction",
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/claudex-compact\" pre",
+            "timeout": 180
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/claudex-compact\" post",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -33,7 +33,7 @@ curl -fsSL https://github.com/liuzhao1225/claudex/releases/latest/download/insta
 - A ChatGPT account with Codex access
 - `curl`, `tar`, and either `shasum` or `sha256sum`
 
-The installer downloads a checksum-pinned CLIProxyAPI binary into Claudex's private data directory, creates a localhost-only configuration, opens Codex OAuth, starts the proxy, and verifies that `gpt-5.6-sol` is available. OAuth authorization in the browser still requires your interaction.
+The installer downloads a checksum-pinned CLIProxyAPI binary into Claudex's private data directory, installs the native compaction bridge for the current platform, creates a localhost-only configuration, opens Codex OAuth, starts the proxy, and verifies that `gpt-5.6-sol` is available. OAuth authorization in the browser still requires your interaction.
 
 Then launch Claude Code with:
 
@@ -60,7 +60,7 @@ The corresponding XDG environment variables are respected. The only additional t
 
 Claudex does not:
 
-- modify Claude Code or Codex configuration;
+- modify Claude Code or Codex configuration; it loads its Claude Code plugin only for the child `claude` process;
 - read or copy `~/.codex/auth.json`;
 - reuse, overwrite, or stop another CLIProxyAPI installation;
 - install a login service, LaunchAgent, or systemd unit;
@@ -84,7 +84,15 @@ claudex version                           Print Claudex and CLIProxyAPI versions
 
 The default model is `gpt-5.6-sol`. An explicit Claude Code `--model` argument is preserved and is never duplicated.
 
-At launch, Claudex sets gateway and model variables only for the child `claude` process:
+## Codex server compaction
+
+Claudex uses Codex's opaque server-compaction item when Claude Code runs `/compact` or automatic compaction. A private CLIProxyAPI plugin records the translated Codex turn. A Claudex-only `PreCompact` hook requests Codex compaction, and `PostCompact` links that opaque item to Claude Code's summary. Later requests send the current system prompt, the opaque item, and only post-compaction messages.
+
+Claude Code's own text summary remains the fallback. If the server request, hook, plugin, or saved state fails, compaction continues without blocking the session. Resume and fork match the saved artifact by summary content, so they do not depend on retaining the original session ID.
+
+Compaction state stays under `~/.local/state/claudex/compaction` with private directory and file modes. Claudex does not print prompts, summaries, auth tokens, or opaque compaction contents.
+
+At launch, Claudex sets gateway, model, and private compaction variables only for the child `claude` process:
 
 - `ANTHROPIC_BASE_URL`
 - `ANTHROPIC_AUTH_TOKEN`
@@ -93,6 +101,7 @@ At launch, Claudex sets gateway and model variables only for the child `claude` 
 - `ANTHROPIC_DEFAULT_SONNET_MODEL`
 - `ANTHROPIC_DEFAULT_HAIKU_MODEL`
 - `CLAUDE_CODE_SUBAGENT_MODEL`
+- `CLAUDEX_COMPACTION_STATE_DIR`
 
 It deliberately does not reproduce the original post's extra behavior and performance overrides: always-on effort, fixed tool concurrency, and disabled Tool Search. Some of those controls are now documented by Anthropic, but they are outside Claudex's minimal, locally tested gateway configuration.
 
@@ -103,6 +112,7 @@ It deliberately does not reproduce the original post's extra behavior and perfor
 - The proxy binds only to `127.0.0.1`; its management API and control panel are disabled.
 - A random 256-bit local API token is stored in a `0600` file and is never printed by `doctor`.
 - Configuration, OAuth, runtime, and state directories are private to the current user.
+- Compaction files use hashed names, atomic writes, `0700` directories, and `0600` files.
 - Claudex resolves and exactly matches both the saved PID and the private executable path before stopping a process.
 - Updates are explicit, staged, checksum-checked, and restore the previous installed version if installation or the post-update health check fails. A proxy that was stopped before the update is stopped again after verification.
 
@@ -113,7 +123,7 @@ The proxy itself still sends prompts and credentials to the selected upstream se
 The one-line installer is a convenience bootstrap. For an auditable installation, verify the immutable release and build attestation first:
 
 ```bash
-version=v0.1.1
+version=v0.2.0
 
 gh release download "$version" \
   --repo liuzhao1225/claudex \
@@ -181,9 +191,11 @@ Plan-specific guidance differs across Plus, Pro, Business, Enterprise, and other
 ```bash
 shellcheck install.sh bin/claudex scripts/*.sh
 shfmt -d -i 2 -ci install.sh bin/claudex scripts/*.sh
+./scripts/build-compaction.sh
+(cd compaction && go test ./...)
 bats tests
 ./scripts/verify-dependency-lock.sh
-./scripts/package.sh v0.1.1 dist
+./scripts/package.sh v0.2.0 dist
 ```
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting. Claudex is available under the [MIT License](LICENSE).

@@ -35,12 +35,23 @@ if [ "$(dirname "$output_dir")" = / ]; then
 fi
 
 rm -rf -- "$output_dir"
-mkdir -p "$output_dir" "$output_dir/.stage/bin" "$output_dir/.stage/deps"
+artifacts_dir=${CLAUDEX_COMPACTION_ARTIFACTS_DIR:-$repo_root/compaction/artifacts}
+[ -d "$artifacts_dir" ] || {
+  printf 'missing compaction artifacts: %s\n' "$artifacts_dir" >&2
+  exit 1
+}
+
+mkdir -p "$output_dir" "$output_dir/.stage/bin" "$output_dir/.stage/deps" \
+  "$output_dir/.stage/compaction/artifacts" "$output_dir/.stage/compaction/claude-plugin"
 
 cp "$repo_root/bin/claudex" "$output_dir/.stage/bin/claudex"
 cp "$repo_root/deps/cliproxyapi.lock" "$output_dir/.stage/deps/cliproxyapi.lock"
 cp "$repo_root/VERSION" "$output_dir/.stage/VERSION"
+cp -R "$artifacts_dir/." "$output_dir/.stage/compaction/artifacts/"
+cp -R "$repo_root/compaction/claude-plugin/." "$output_dir/.stage/compaction/claude-plugin/"
 chmod 755 "$output_dir/.stage/bin/claudex"
+find "$output_dir/.stage/compaction/artifacts" -type f -exec chmod 755 {} +
+find "$output_dir/.stage/compaction/claude-plugin" -type f -exec chmod 644 {} +
 chmod 644 "$output_dir/.stage/deps/cliproxyapi.lock" "$output_dir/.stage/VERSION"
 
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then

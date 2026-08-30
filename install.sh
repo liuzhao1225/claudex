@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-CLAUDEX_VERSION="0.1.1"
+CLAUDEX_VERSION="0.2.0"
 CLAUDEX_REPOSITORY="liuzhao1225/claudex"
 
 : "${HOME:?HOME must be set}"
@@ -17,6 +17,8 @@ BIN_DIR=$(printf '%s' "$BIN_DIR" | sed 's://*:/:g; s:/$::')
 DATA_DIR=$(printf '%s' "$DATA_DIR" | sed 's://*:/:g; s:/$::')
 STATE_DIR=$(printf '%s' "$STATE_DIR" | sed 's://*:/:g; s:/$::')
 LOCK_DEST="$DATA_DIR/deps/cliproxyapi.lock"
+CPA_PLUGIN_DIR="$DATA_DIR/cliproxyapi/plugins"
+CLAUDE_PLUGIN_DIR="$DATA_DIR/claude-plugin/claudex-compaction"
 VERSION_DEST="$DATA_DIR/VERSION"
 SHELL_RC_RECORD="$DATA_DIR/shell-rc"
 INSTALL_ONLY="${CLAUDEX_INSTALL_ONLY:-0}"
@@ -85,6 +87,22 @@ checksum_file() {
   else
     return 1
   fi
+}
+
+target_for() {
+  os=$1
+  arch=$2
+  case "$os" in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    *) return 1 ;;
+  esac
+  case "$arch" in
+    arm64 | aarch64) arch=aarch64 ;;
+    x86_64 | amd64) arch=amd64 ;;
+    *) return 1 ;;
+  esac
+  printf '%s_%s\n' "$os" "$arch"
 }
 
 release_checksum_matches() {
@@ -242,6 +260,16 @@ install_bundle() {
   [ -f "$bundle_root/bin/claudex" ] || die "release bundle is missing bin/claudex"
   [ -f "$bundle_root/deps/cliproxyapi.lock" ] || die "release bundle is missing the CLIProxyAPI lock"
   [ -f "$bundle_root/VERSION" ] || die "release bundle is missing VERSION"
+  target=$(target_for "$(uname -s)" "$(uname -m)") || die "unsupported platform: $(uname -s)/$(uname -m)"
+  artifact_root="$bundle_root/compaction/artifacts/$target"
+  [ -f "$artifact_root/claudex-compact" ] || die "release bundle is missing the $target compaction helper"
+  case "$target" in
+    darwin_*) plugin_source="$artifact_root/claudex-compaction.dylib" ;;
+    linux_*) plugin_source="$artifact_root/claudex-compaction.so" ;;
+  esac
+  [ -f "$plugin_source" ] || die "release bundle is missing the $target CLIProxyAPI plugin"
+  [ -f "$bundle_root/compaction/claude-plugin/.claude-plugin/plugin.json" ] || die "release bundle is missing Claude plugin metadata"
+  [ -f "$bundle_root/compaction/claude-plugin/hooks/hooks.json" ] || die "release bundle is missing Claude compaction hooks"
   bundle_version=$(tr -d '[:space:]' <"$bundle_root/VERSION")
   [ "$bundle_version" = "$CLAUDEX_VERSION" ] || die "release bundle version mismatch"
 
@@ -249,12 +277,19 @@ install_bundle() {
   mkdir -p "$BIN_DIR"
   mark_owned_dir "$DATA_DIR"
   mark_owned_dir "$STATE_DIR"
-  mkdir -p "$DATA_DIR/deps"
-  chmod 700 "$DATA_DIR/deps" 2>/dev/null || true
+  mkdir -p "$DATA_DIR/deps" "$CPA_PLUGIN_DIR" "$CLAUDE_PLUGIN_DIR/.claude-plugin" "$CLAUDE_PLUGIN_DIR/hooks" "$CLAUDE_PLUGIN_DIR/bin"
+  chmod 700 "$DATA_DIR/deps" "$CPA_PLUGIN_DIR" "$DATA_DIR/claude-plugin" "$CLAUDE_PLUGIN_DIR" \
+    "$CLAUDE_PLUGIN_DIR/.claude-plugin" "$CLAUDE_PLUGIN_DIR/hooks" "$CLAUDE_PLUGIN_DIR/bin" 2>/dev/null || true
 
   copy_atomically "$bundle_root/bin/claudex" "$BIN_DIR/claudex" 755
   copy_atomically "$bundle_root/deps/cliproxyapi.lock" "$LOCK_DEST" 600
   copy_atomically "$bundle_root/VERSION" "$VERSION_DEST" 600
+  copy_atomically "$artifact_root/claudex-compact" "$CLAUDE_PLUGIN_DIR/bin/claudex-compact" 700
+  copy_atomically "$plugin_source" "$CPA_PLUGIN_DIR/$(basename "$plugin_source")" 700
+  copy_atomically "$bundle_root/compaction/claude-plugin/.claude-plugin/plugin.json" \
+    "$CLAUDE_PLUGIN_DIR/.claude-plugin/plugin.json" 600
+  copy_atomically "$bundle_root/compaction/claude-plugin/hooks/hooks.json" \
+    "$CLAUDE_PLUGIN_DIR/hooks/hooks.json" 600
 }
 
 main() {

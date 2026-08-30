@@ -49,6 +49,19 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: compaction/go.mod
+          cache: false
+
+      - name: Build compaction bridge
+        run: ./scripts/build-compaction.sh
+
+      - name: Run Go tests
+        working-directory: compaction
+        run: go test ./...
+
       - name: Install Bats
         id: bats
         uses: bats-core/bats-action@77d6fb60505b4d0d1d73e48bd035b55074bbfb43 # v4.0.0

@@ -18,9 +18,47 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
+  build-compaction:
+    name: compaction (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux_amd64
+          - runner: ubuntu-24.04-arm
+            target: linux_aarch64
+          - runner: macos-15
+            target: darwin_aarch64
+          - runner: macos-15-intel
+            target: darwin_amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: compaction/go.mod
+          cache: false
+
+      - name: Build native compaction bridge
+        run: ./scripts/build-compaction.sh
+
+      - name: Upload native compaction bridge
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compaction-${{ matrix.target }}
+          path: compaction/artifacts/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     name: release
-    needs: ci
+    needs:
+      - ci
+      - build-compaction
     if: github.actor == 'liuzhao1225'
     runs-on: ubuntu-24.04
     permissions:
@@ -46,6 +84,24 @@ jobs:
           git fetch origin main
           commit=$(git rev-list -n 1 "$tag")
           git merge-base --is-ancestor "$commit" origin/main
+
+      - name: Download native compaction bridges
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: compaction-*
+          path: built-compaction
+
+      - name: Assemble native compaction bridges
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p compaction/artifacts
+          for source in built-compaction/compaction-*; do
+            target=${source##*/compaction-}
+            mkdir -p "compaction/artifacts/$target"
+            cp -R "$source/." "compaction/artifacts/$target/"
+          done
+          test "$(find compaction/artifacts -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 4
 
       - name: Package release
         run: ./scripts/package.sh "$GITHUB_REF_NAME" dist

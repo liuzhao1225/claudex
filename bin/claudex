@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-CLAUDEX_VERSION="0.1.1"
+CLAUDEX_VERSION="0.2.0"
 CLAUDEX_REPOSITORY="liuzhao1225/claudex"
 DEFAULT_MODEL="gpt-5.6-sol"
 DEFAULT_PORT="8317"
@@ -27,6 +27,10 @@ SETTINGS_FILE="$CONFIG_DIR/settings"
 CPA_CONFIG="$CONFIG_DIR/cliproxyapi.yaml"
 AUTH_DIR="$DATA_DIR/auth"
 CPA_ROOT="$DATA_DIR/cliproxyapi"
+CPA_PLUGIN_DIR="$CPA_ROOT/plugins"
+CLAUDE_PLUGIN_DIR="$DATA_DIR/claude-plugin/claudex-compaction"
+COMPACTION_HELPER="$CLAUDE_PLUGIN_DIR/bin/claudex-compact"
+COMPACTION_STATE_DIR="$STATE_DIR/compaction"
 LOCK_FILE="$DATA_DIR/deps/cliproxyapi.lock"
 PID_FILE="$STATE_DIR/cliproxyapi.pid"
 LOG_FILE="$STATE_DIR/cliproxyapi.log"
@@ -191,14 +195,14 @@ ensure_dirs() {
   mark_owned_dir "$CONFIG_DIR"
   mark_owned_dir "$DATA_DIR"
   mark_owned_dir "$STATE_DIR"
-  mkdir -p "$AUTH_DIR" "$CPA_ROOT" "$DATA_DIR/deps"
-  chmod 700 "$AUTH_DIR" "$CPA_ROOT" "$DATA_DIR/deps" 2>/dev/null || true
+  mkdir -p "$AUTH_DIR" "$CPA_ROOT" "$CPA_PLUGIN_DIR" "$DATA_DIR/deps" "$COMPACTION_STATE_DIR"
+  chmod 700 "$AUTH_DIR" "$CPA_ROOT" "$CPA_PLUGIN_DIR" "$DATA_DIR/deps" "$COMPACTION_STATE_DIR" 2>/dev/null || true
 }
 
 setting_get() {
   key=$1
   [ -f "$SETTINGS_FILE" ] || return 1
-  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$SETTINGS_FILE"
+  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit }' "$SETTINGS_FILE"
 }
 
 load_settings() {
@@ -224,7 +228,7 @@ save_settings() {
 lock_get() {
   key=$1
   [ -f "$LOCK_FILE" ] || return 1
-  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$LOCK_FILE"
+  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit }' "$LOCK_FILE"
 }
 
 validate_model() {
@@ -278,6 +282,14 @@ target_for() {
   printf '%s_%s\n' "$os" "$arch"
 }
 
+compaction_plugin_file() {
+  case "$(target_for "$(uname -s)" "$(uname -m)" 2>/dev/null || true)" in
+    darwin_*) printf '%s/claudex-compaction.dylib\n' "$CPA_PLUGIN_DIR" ;;
+    linux_*) printf '%s/claudex-compaction.so\n' "$CPA_PLUGIN_DIR" ;;
+    *) return 1 ;;
+  esac
+}
+
 port_is_listening() {
   port=$1
   if command_exists lsof; then
@@ -315,6 +327,8 @@ yaml_quote() {
 write_proxy_config() {
   auth_quoted=$(yaml_quote "$AUTH_DIR")
   token_quoted=$(yaml_quote "$LOCAL_TOKEN")
+  plugin_dir_quoted=$(yaml_quote "$CPA_PLUGIN_DIR")
+  compaction_state_quoted=$(yaml_quote "$COMPACTION_STATE_DIR")
   tmp="$CPA_CONFIG.tmp.$$"
   umask 077
   {
@@ -331,7 +345,15 @@ write_proxy_config() {
     printf 'commercial-mode: true\n'
     printf 'request-log: false\n'
     printf 'logging-to-file: false\n'
-    printf 'usage-statistics-enabled: false\n'
+    printf 'usage-statistics-enabled: false\n\n'
+    printf 'plugins:\n'
+    printf '  enabled: true\n'
+    printf "  dir: '%s'\n" "$plugin_dir_quoted"
+    printf '  configs:\n'
+    printf '    claudex-compaction:\n'
+    printf '      enabled: true\n'
+    printf '      priority: 1\n'
+    printf "      state_dir: '%s'\n" "$compaction_state_quoted"
   } >"$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$CPA_CONFIG"
@@ -902,6 +924,17 @@ doctor_command() {
     failed=1
   fi
 
+  plugin_file=$(compaction_plugin_file || true)
+  for runtime_file in "$COMPACTION_HELPER" "$CLAUDE_PLUGIN_DIR/.claude-plugin/plugin.json" \
+    "$CLAUDE_PLUGIN_DIR/hooks/hooks.json" "$plugin_file"; do
+    if [ -n "$runtime_file" ] && [ -f "$runtime_file" ]; then
+      printf '  [ok] compaction runtime: %s\n' "$(basename "$runtime_file")"
+    else
+      printf '  [fail] compaction runtime missing: %s\n' "${runtime_file:-unsupported platform}"
+      failed=1
+    fi
+  done
+
   if health_ok; then
     response=$(models_response || true)
     if model_in_response "$response" "$MODEL"; then
@@ -961,10 +994,18 @@ update_command() {
   mkdir -p "$ROLLBACK_DIR"
   rollback_stage="$ROLLBACK_DIR/.current.tmp.$$"
   rm -rf -- "$rollback_stage"
-  mkdir -p "$rollback_stage/bin" "$rollback_stage/deps"
+  mkdir -p "$rollback_stage/bin" "$rollback_stage/deps" "$rollback_stage/runtime"
   cp "$BIN_DIR/claudex" "$rollback_stage/bin/claudex"
   cp "$LOCK_FILE" "$rollback_stage/deps/cliproxyapi.lock"
   printf '%s\n' "$CLAUDEX_VERSION" >"$rollback_stage/VERSION"
+  printf 'claudex-compaction-v1\n' >"$rollback_stage/runtime/manifest"
+  if [ -d "$CLAUDE_PLUGIN_DIR" ]; then
+    cp -Rp "$CLAUDE_PLUGIN_DIR" "$rollback_stage/runtime/claude-plugin"
+  fi
+  current_plugin=$(compaction_plugin_file || true)
+  if [ -n "$current_plugin" ] && [ -f "$current_plugin" ]; then
+    cp -p "$current_plugin" "$rollback_stage/runtime/$(basename "$current_plugin")"
+  fi
   chmod -R go-rwx "$rollback_stage"
   rollback_previous="$ROLLBACK_DIR/.current.previous.$$"
   rm -rf -- "$rollback_previous"
@@ -1021,6 +1062,19 @@ rollback_command() {
   cp "$backup/deps/cliproxyapi.lock" "$LOCK_FILE.tmp.$$"
   chmod 600 "$LOCK_FILE.tmp.$$"
   mv -f "$LOCK_FILE.tmp.$$" "$LOCK_FILE"
+  rm -rf -- "$CLAUDE_PLUGIN_DIR"
+  rm -f "$CPA_PLUGIN_DIR/claudex-compaction.dylib" "$CPA_PLUGIN_DIR/claudex-compaction.so"
+  if [ -f "$backup/runtime/manifest" ]; then
+    if [ -d "$backup/runtime/claude-plugin" ]; then
+      mkdir -p "$(dirname "$CLAUDE_PLUGIN_DIR")"
+      cp -Rp "$backup/runtime/claude-plugin" "$CLAUDE_PLUGIN_DIR"
+    fi
+    for saved_plugin in "$backup"/runtime/claudex-compaction.*; do
+      [ -f "$saved_plugin" ] || continue
+      mkdir -p "$CPA_PLUGIN_DIR"
+      cp -p "$saved_plugin" "$CPA_PLUGIN_DIR/$(basename "$saved_plugin")"
+    done
+  fi
   printf '%s\n' "$previous" >"$DATA_DIR/VERSION.tmp.$$"
   chmod 600 "$DATA_DIR/VERSION.tmp.$$"
   mv -f "$DATA_DIR/VERSION.tmp.$$" "$DATA_DIR/VERSION"
@@ -1178,11 +1232,12 @@ launch_claude() {
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$effective_model"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$effective_model"
   export CLAUDE_CODE_SUBAGENT_MODEL="$effective_model"
+  export CLAUDEX_COMPACTION_STATE_DIR="$COMPACTION_STATE_DIR"
 
   if args_have_model "$@"; then
-    exec claude "$@"
+    exec claude --plugin-dir "$CLAUDE_PLUGIN_DIR" "$@"
   else
-    exec claude --model "$effective_model" "$@"
+    exec claude --plugin-dir "$CLAUDE_PLUGIN_DIR" --model "$effective_model" "$@"
   fi
 }
 

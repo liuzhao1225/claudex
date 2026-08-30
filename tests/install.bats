@@ -47,7 +47,10 @@ teardown() {
   [ "$status" -eq 0 ]
   [ -x "$TEST_HOME/.local/bin/claudex" ]
   [ -f "$TEST_HOME/.local/share/claudex/deps/cliproxyapi.lock" ]
-  [ "$(tr -d '[:space:]' <"$TEST_HOME/.local/share/claudex/VERSION")" = 0.1.1 ]
+  [ "$(tr -d '[:space:]' <"$TEST_HOME/.local/share/claudex/VERSION")" = 0.2.0 ]
+  [ -x "$TEST_HOME/.local/share/claudex/claude-plugin/claudex-compaction/bin/claudex-compact" ]
+  [ -f "$TEST_HOME/.local/share/claudex/claude-plugin/claudex-compaction/hooks/hooks.json" ]
+  find "$TEST_HOME/.local/share/claudex/cliproxyapi/plugins" -type f -name 'claudex-compaction.*' | grep -q .
 }
 
 @test "PATH modification is idempotent" {
@@ -95,14 +98,16 @@ teardown() {
 
 @test "release package contains only the expected runtime files" {
   output_dir="$TEST_HOME/dist"
-  run "$REPO_ROOT/scripts/package.sh" v0.1.1 "$output_dir"
+  run "$REPO_ROOT/scripts/package.sh" v0.2.0 "$output_dir"
   [ "$status" -eq 0 ]
 
-  run tar -tzf "$output_dir/claudex-v0.1.1.tar.gz"
+  run tar -tzf "$output_dir/claudex-v0.2.0.tar.gz"
   [ "$status" -eq 0 ]
   [[ "$output" == *"./bin/claudex"* ]]
   [[ "$output" == *"./deps/cliproxyapi.lock"* ]]
   [[ "$output" == *"./VERSION"* ]]
+  [[ "$output" == *"./compaction/artifacts/"* ]]
+  [[ "$output" == *"./compaction/claude-plugin/hooks/hooks.json"* ]]
   [ -f "$output_dir/SHA256SUMS" ]
 }
 

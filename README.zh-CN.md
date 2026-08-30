@@ -60,7 +60,7 @@ Claudex 的主要安装文件位于以下用户目录：
 
 Claudex 不会：
 
-- 修改 Claude Code 或 Codex 的全局配置；
+- 修改 Claude Code 或 Codex 的全局配置；Claudex 插件只加载到当前子进程；
 - 读取或复制 `~/.codex/auth.json`；
 - 复用、覆盖或停止用户已有的 CLIProxyAPI；
 - 安装 LaunchAgent、systemd 或开机服务；
@@ -84,7 +84,13 @@ claudex version                         显示 Claudex 与 CPA 版本
 
 默认模型为 `gpt-5.6-sol`。如果用户显式传入 Claude Code 的 `--model`，Claudex 会原样保留，不会重复追加。
 
-Claudex 只给当前 `claude` 子进程临时设置已实际验证的 gateway、默认模型和子代理模型变量；不会复刻原帖中额外的行为和性能覆盖项：始终开启 effort、固定工具并发、关闭 Tool Search。其中部分控制项现在已有 Anthropic 文档，但不属于 Claudex 的最小本机验证配置。
+## Codex 服务端压缩
+
+Claude Code 执行 `/compact` 或自动压缩时，Claudex 会请求 Codex 生成不透明的服务端压缩项。后续请求保留当前系统提示，只发送该压缩项和压缩后的新消息。若服务端请求、hook、插件或本地状态失败，Claude Code 会继续使用自身的文本摘要，不会阻塞会话。恢复和分叉会按摘要内容找到压缩项，不依赖原会话 ID。
+
+压缩状态保存在 `~/.local/state/claudex/compaction`。目录权限为 `0700`，文件权限为 `0600`。Claudex 不会输出 prompt、摘要、token 或不透明压缩内容。
+
+Claudex 只给当前 `claude` 子进程临时设置已实际验证的 gateway、默认模型、子代理模型和压缩变量；不会复刻原帖中额外的行为和性能覆盖项：始终开启 effort、固定工具并发、关闭 Tool Search。其中部分控制项现在已有 Anthropic 文档，但不属于 Claudex 的最小本机验证配置。
 
 ## 安全设计
 
@@ -103,7 +109,7 @@ Claudex 只给当前 `claude` 子进程临时设置已实际验证的 gateway、
 一行命令属于便捷 bootstrap。希望先验证不可变 Release 和构建证明时，可以执行：
 
 ```bash
-version=v0.1.1
+version=v0.2.0
 
 gh release download "$version" \
   --repo liuzhao1225/claudex \
@@ -165,9 +171,11 @@ Plus、Pro、Business、Enterprise 等不同账号类型适用的方案说明并
 ```bash
 shellcheck install.sh bin/claudex scripts/*.sh
 shfmt -d -i 2 -ci install.sh bin/claudex scripts/*.sh
+./scripts/build-compaction.sh
+(cd compaction && go test ./...)
 bats tests
 ./scripts/verify-dependency-lock.sh
-./scripts/package.sh v0.1.1 dist
+./scripts/package.sh v0.2.0 dist
 ```
 
 安全问题请阅读 [SECURITY.md](SECURITY.md)。项目采用 [MIT License](LICENSE)。

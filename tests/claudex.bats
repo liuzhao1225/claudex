@@ -18,6 +18,19 @@ teardown() {
   rm -rf "$TEST_HOME"
 }
 
+@test "reads CRLF settings and dependency locks" {
+  ensure_dirs
+  printf 'PORT=8317\r\nMODEL=gpt-test\r\nLOCAL_TOKEN=token\r\n' >"$SETTINGS_FILE"
+  printf 'version=7.2.74\r\nbase_url=https://example.test\r\n' >"$LOCK_FILE"
+
+  load_settings
+  [ "$PORT" = 8317 ]
+  [ "$MODEL" = gpt-test ]
+  [ "$LOCAL_TOKEN" = token ]
+  [ "$(lock_get version)" = 7.2.74 ]
+  [ "$(lock_get base_url)" = https://example.test ]
+}
+
 @test "maps every supported OS and architecture" {
   run target_for Darwin arm64
   [ "$status" -eq 0 ]
@@ -66,6 +79,10 @@ teardown() {
   grep -Fq 'disable-control-panel: true' "$CPA_CONFIG"
   grep -Fq 'commercial-mode: true' "$CPA_CONFIG"
   grep -Fq "auth-dir: '$AUTH_DIR'" "$CPA_CONFIG"
+  grep -Fq 'plugins:' "$CPA_CONFIG"
+  grep -Fq '    claudex-compaction:' "$CPA_CONFIG"
+  grep -Fq "      state_dir: '$COMPACTION_STATE_DIR'" "$CPA_CONFIG"
+  [ "$(file_mode "$COMPACTION_STATE_DIR")" = 700 ]
 }
 
 @test "recognizes an exact model and lists GPT models" {
@@ -363,6 +380,7 @@ printf 'base=%s\n' "$ANTHROPIC_BASE_URL"
 printf 'token=%s\n' "$ANTHROPIC_AUTH_TOKEN"
 printf 'model=%s\n' "$ANTHROPIC_MODEL"
 printf 'subagent=%s\n' "$CLAUDE_CODE_SUBAGENT_MODEL"
+printf 'compaction=%s\n' "$CLAUDEX_COMPACTION_STATE_DIR"
 printf 'args='
 printf '<%s>' "$@"
 printf '\n'
@@ -384,7 +402,8 @@ SCRIPT
   [[ "$output" == *"base=http://127.0.0.1:8317"* ]]
   [[ "$output" == *"model=gpt-5.6-sol"* ]]
   [[ "$output" == *"subagent=gpt-5.6-sol"* ]]
-  [[ "$output" == *"args=<--model><gpt-5.6-sol><--continue>"* ]]
+  [[ "$output" == *"args=<--plugin-dir><$CLAUDE_PLUGIN_DIR><--model><gpt-5.6-sol><--continue>"* ]]
+  [[ "$output" == *"compaction=$COMPACTION_STATE_DIR"* ]]
 }
 
 @test "preserves an explicit Claude model without adding a duplicate" {
@@ -411,7 +430,7 @@ SCRIPT
   run launch_claude --model gpt-alt --print hello
   [ "$status" -eq 0 ]
   [[ "$output" == *"model=gpt-alt"* ]]
-  [[ "$output" == *"args=<--model><gpt-alt><--print><hello>"* ]]
+  [[ "$output" == *"args=<--plugin-dir><$CLAUDE_PLUGIN_DIR><--model><gpt-alt><--print><hello>"* ]]
 }
 
 @test "launch distinguishes an unreachable catalog from a missing model" {
@@ -459,6 +478,12 @@ SCRIPT
   : >"$CPA_BIN"
   chmod +x "$CPA_BIN"
   checksum_file "$CPA_BIN" >"$(dirname "$CPA_BIN")/.binary-sha256"
+  mkdir -p "$CLAUDE_PLUGIN_DIR/.claude-plugin" "$CLAUDE_PLUGIN_DIR/hooks" "$CLAUDE_PLUGIN_DIR/bin" "$CPA_PLUGIN_DIR"
+  : >"$CLAUDE_PLUGIN_DIR/.claude-plugin/plugin.json"
+  : >"$CLAUDE_PLUGIN_DIR/hooks/hooks.json"
+  : >"$COMPACTION_HELPER"
+  : >"$(compaction_plugin_file)"
+  chmod 700 "$COMPACTION_HELPER" "$(compaction_plugin_file)"
   health_ok() { return 0; }
   models_response() { printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"}]}'; }
 
@@ -567,6 +592,9 @@ SCRIPT
   LOCAL_TOKEN=test-token
   save_settings
   write_proxy_config
+  mkdir -p "$CLAUDE_PLUGIN_DIR/bin" "$CPA_PLUGIN_DIR"
+  printf 'original-helper\n' >"$COMPACTION_HELPER"
+  printf 'original-plugin\n' >"$(compaction_plugin_file)"
 
   release_fixture="$TEST_HOME/release"
   mkdir -p "$release_fixture"
@@ -586,6 +614,11 @@ exit 0
 STUB
 chmod 755 "$CLAUDEX_BIN_DIR/claudex"
 printf '%s\n' changed-lock >"$CLAUDEX_DATA_DIR/deps/cliproxyapi.lock"
+printf '%s\n' changed-helper >"$CLAUDEX_DATA_DIR/claude-plugin/claudex-compaction/bin/claudex-compact"
+case "$(uname -s)" in
+  Darwin) printf '%s\n' changed-plugin >"$CLAUDEX_DATA_DIR/cliproxyapi/plugins/claudex-compaction.dylib" ;;
+  Linux) printf '%s\n' changed-plugin >"$CLAUDEX_DATA_DIR/cliproxyapi/plugins/claudex-compaction.so" ;;
+esac
 SCRIPT
   chmod +x "$release_fixture/install.sh"
   {
@@ -604,5 +637,7 @@ SCRIPT
   [[ "$output" == *"rolling back"* ]]
   cmp -s "$BIN_DIR/claudex" "$REPO_ROOT/bin/claudex"
   cmp -s "$LOCK_FILE" "$REPO_ROOT/deps/cliproxyapi.lock"
-  [ "$(tr -d '[:space:]' <"$DATA_DIR/VERSION")" = 0.1.1 ]
+  [ "$(cat "$COMPACTION_HELPER")" = original-helper ]
+  [ "$(cat "$(compaction_plugin_file)")" = original-plugin ]
+  [ "$(tr -d '[:space:]' <"$DATA_DIR/VERSION")" = 0.2.0 ]
 }
