@@ -64,6 +64,7 @@ func BuildCompactionRequest(turn Turn, sessionID, customInstructions string) ([]
 			compactionInput = append(compactionInput, item)
 		}
 	}
+	compactionInput = withoutOrphanedFunctionCalls(compactionInput)
 	compactionInput = append(compactionInput, map[string]any{"type": "compaction_trigger"})
 	compactionRequest := map[string]any{
 		"model":            request["model"],
@@ -81,6 +82,32 @@ func BuildCompactionRequest(turn Turn, sessionID, customInstructions string) ([]
 		}
 	}
 	return json.Marshal(compactionRequest)
+}
+
+func withoutOrphanedFunctionCalls(input []any) []any {
+	outputs := make(map[string]struct{})
+	for _, item := range input {
+		object, ok := item.(map[string]any)
+		if !ok || object["type"] != "function_call_output" {
+			continue
+		}
+		if callID, ok := object["call_id"].(string); ok && callID != "" {
+			outputs[callID] = struct{}{}
+		}
+	}
+	filtered := make([]any, 0, len(input))
+	for _, item := range input {
+		object, ok := item.(map[string]any)
+		if !ok || object["type"] != "function_call" {
+			filtered = append(filtered, item)
+			continue
+		}
+		callID, _ := object["call_id"].(string)
+		if _, complete := outputs[callID]; complete && callID != "" {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
 }
 
 func ParseCompactionEvent(data []byte) (json.RawMessage, bool) {

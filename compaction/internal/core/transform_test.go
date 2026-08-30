@@ -40,6 +40,29 @@ func TestBuildCompactionRequestPreservesControlsAndMovesDeveloperMessage(t *test
 	}
 }
 
+func TestBuildCompactionRequestDropsOrphanedFunctionCallFromInterruptedTurn(t *testing.T) {
+	turn := Turn{
+		Request: json.RawMessage(`{"model":"gpt-test","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"function_call","call_id":"call-complete","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call-complete","output":"done"}]}`),
+		Output: []json.RawMessage{
+			json.RawMessage(`{"type":"reasoning","encrypted_content":"opaque"}`),
+			json.RawMessage(`{"type":"function_call","call_id":"call-interrupted","name":"lookup","arguments":"{}"}`),
+		},
+	}
+
+	body, err := BuildCompactionRequest(turn, "session-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "call-interrupted") {
+		t.Fatalf("orphaned function call survived: %s", body)
+	}
+	for _, wanted := range []string{"call-complete", "compaction_trigger", "encrypted_content"} {
+		if !strings.Contains(string(body), wanted) {
+			t.Fatalf("request lost %q: %s", wanted, body)
+		}
+	}
+}
+
 func TestApplyArtifactReplacesSummaryPrefixAndPreservesCurrentSystemAndSuffix(t *testing.T) {
 	body := []byte(`{"model":"gpt-test","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"current system"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"This session is being continued from a previous conversation that ran out of context. SUMMARY-123"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"after compact"}]}]}`)
 	artifact := Artifact{Summary: "SUMMARY-123", Compaction: json.RawMessage(`{"type":"compaction","encrypted_content":"opaque"}`)}
