@@ -355,6 +355,76 @@ teardown() {
   [[ "$output" == *"new process was terminated"* ]]
 }
 
+@test "waits while a cold-started child retains its start identity before exec" {
+  ensure_dirs
+  mkdir -p "$(dirname "$CPA_BIN")"
+  cp /bin/sleep "$CPA_BIN"
+  chmod +x "$CPA_BIN"
+  PORT=8317
+  MODEL=gpt-5.6-sol
+  LOCAL_TOKEN=test-token
+  save_settings
+  write_proxy_config
+  health_count="$TEST_HOME/health-count"
+  printf '%s\n' 0 >"$health_count"
+  health_ok() {
+    count=$(cat "$health_count")
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$health_count"
+    [ "$count" -ge 3 ]
+  }
+  port_is_listening() { return 1; }
+  nohup() { exec /bin/sleep 30; }
+  process_start_identity() { printf '%s\n' canonical-start; }
+  process_matches_proxy() { return 1; }
+  process_has_start_identity() { return 0; }
+  sleep() { return 0; }
+
+  run start_proxy
+  started_pid=$(sed -n '1p' "$PID_FILE")
+  kill "$started_pid" 2>/dev/null || true
+  wait "$started_pid" 2>/dev/null || true
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "$health_count")" -eq 3 ]
+  [[ "$output" != *"proxy exited during startup"* ]]
+}
+
+@test "prefers the native Claude binary installed beside Claudex" {
+  mkdir -p "$BIN_DIR" "$TEST_HOME/fallback-bin"
+  : >"$BIN_DIR/claude"
+  : >"$TEST_HOME/fallback-bin/claude"
+  chmod +x "$BIN_DIR/claude" "$TEST_HOME/fallback-bin/claude"
+  export PATH="$TEST_HOME/fallback-bin:$PATH"
+
+  run find_claude
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "$BIN_DIR/claude" ]
+}
+
+@test "launch fails fast when Codex OAuth credentials are missing" {
+  mkdir -p "$TEST_HOME/fake-bin"
+  cat >"$TEST_HOME/fake-bin/claude" <<'SCRIPT'
+#!/usr/bin/env bash
+exit 0
+SCRIPT
+  chmod +x "$TEST_HOME/fake-bin/claude"
+  export PATH="$TEST_HOME/fake-bin:$PATH"
+  ensure_dirs
+  PORT=8317
+  MODEL=gpt-5.6-sol
+  LOCAL_TOKEN=test-token
+  save_settings
+  start_proxy() { return 0; }
+
+  run launch_claude
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Codex OAuth credentials are missing"* ]]
+  [[ "$output" == *"claudex login --no-browser"* ]]
+}
+
 @test "injects documented gateway variables and the default model once" {
   mkdir -p "$TEST_HOME/fake-bin"
   cat >"$TEST_HOME/fake-bin/claude" <<'SCRIPT'
@@ -371,6 +441,7 @@ SCRIPT
   export PATH="$TEST_HOME/fake-bin:$PATH"
 
   ensure_dirs
+  printf '{}\n' >"$AUTH_DIR/codex-test.json"
   PORT=8317
   MODEL=gpt-5.6-sol
   LOCAL_TOKEN=test-token
@@ -400,6 +471,7 @@ SCRIPT
   export PATH="$TEST_HOME/fake-bin:$PATH"
 
   ensure_dirs
+  printf '{}\n' >"$AUTH_DIR/codex-test.json"
   PORT=8317
   MODEL=gpt-5.6-sol
   LOCAL_TOKEN=test-token
@@ -423,6 +495,8 @@ SCRIPT
   chmod +x "$TEST_HOME/fake-bin/claude"
   export PATH="$TEST_HOME/fake-bin:$PATH"
 
+  ensure_dirs
+  printf '{}\n' >"$AUTH_DIR/codex-test.json"
   PORT=8317
   MODEL=gpt-5.6-sol
   LOCAL_TOKEN=test-token
@@ -453,6 +527,7 @@ SCRIPT
   PORT=8317
   MODEL=gpt-5.6-sol
   LOCAL_TOKEN=super-secret-local-token
+  printf '{}\n' >"$AUTH_DIR/codex-test.json"
   save_settings
   write_proxy_config
   cp "$REPO_ROOT/deps/cliproxyapi.lock" "$LOCK_FILE"

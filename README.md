@@ -148,8 +148,10 @@ claudex status
 
 Common failures:
 
+- **Codex OAuth credentials are missing:** run `claudex login --no-browser` and complete the printed login flow.
 - **Port 1455 is occupied:** Codex OAuth needs its callback listener. Stop that listener and rerun `claudex login`.
 - **Port 8317 is occupied:** initial setup selects the next free port through 8399. If the persisted port is later taken by another program, rerun `claudex setup`.
+- **First launch after WSL starts is slow:** loading the proxy executable can take several seconds. Claudex waits for the owned process instead of starting a duplicate.
 - **`gpt-5.6-sol` is absent:** the installer reports the available `gpt-*` models and exits nonzero. Claudex never silently substitutes a model.
 - **Headless Linux:** use `claudex setup --no-browser` or `claudex login --no-browser` and follow the URL printed by CLIProxyAPI.
 

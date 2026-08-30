@@ -195,6 +195,10 @@ ensure_dirs() {
   chmod 700 "$AUTH_DIR" "$CPA_ROOT" "$DATA_DIR/deps" 2>/dev/null || true
 }
 
+auth_files_exist() {
+  [ -d "$AUTH_DIR" ] && find "$AUTH_DIR" -type f -name '*.json' -print -quit 2>/dev/null | grep -q .
+}
+
 setting_get() {
   key=$1
   [ -f "$SETTINGS_FILE" ] || return 1
@@ -455,6 +459,15 @@ write_pid_file() {
   fi
 }
 
+process_has_start_identity() {
+  pid=$1
+  expected_start=$2
+  [ -n "$pid" ] && [ -n "$expected_start" ] || return 1
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  actual_start=$(process_start_identity "$pid" || true)
+  [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ]
+}
+
 process_matches_proxy() {
   pid=$1
   expected_executable=${2:-$(resolved_executable_path "$CPA_BIN" 2>/dev/null || true)}
@@ -472,11 +485,7 @@ process_matches_proxy() {
   fi
 
   [ -n "$actual_executable" ] && [ "$actual_executable" = "$expected_executable" ] || return 1
-  if [ -n "$expected_start" ]; then
-    actual_start=$(process_start_identity "$pid" || true)
-    [ -n "$actual_start" ] && [ "$actual_start" = "$expected_start" ] || return 1
-  fi
-  return 0
+  [ -z "$expected_start" ] || process_has_start_identity "$pid" "$expected_start"
 }
 
 owned_pid() {
@@ -603,7 +612,8 @@ start_proxy() {
     die "could not record the proxy process identity"
   fi
   if ! write_pid_file "$pid" "$runtime_cpa" "$start_identity"; then
-    if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+    if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity" ||
+      process_has_start_identity "$pid" "$start_identity"; then
       kill "$pid" >/dev/null 2>&1 || true
       attempts=0
       while kill -0 "$pid" >/dev/null 2>&1 && [ "$attempts" -lt 5 ]; do
@@ -624,7 +634,8 @@ start_proxy() {
     if health_ok; then
       return 0
     fi
-    if ! process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+    if ! process_matches_proxy "$pid" "$runtime_cpa" "$start_identity" &&
+      ! process_has_start_identity "$pid" "$start_identity"; then
       rm -f "$PID_FILE"
       warn "proxy exited during startup; see $LOG_FILE"
       return 1
@@ -632,7 +643,8 @@ start_proxy() {
     sleep 1
     attempts=$((attempts + 1))
   done
-  if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity"; then
+  if process_matches_proxy "$pid" "$runtime_cpa" "$start_identity" ||
+    process_has_start_identity "$pid" "$start_identity"; then
     kill "$pid" >/dev/null 2>&1 || true
     attempts=0
     while kill -0 "$pid" >/dev/null 2>&1 && [ "$attempts" -lt 5 ]; do
@@ -685,8 +697,16 @@ restart_command() {
   info "proxy restarted"
 }
 
+find_claude() {
+  if [ -x "$BIN_DIR/claude" ]; then
+    printf '%s\n' "$BIN_DIR/claude"
+    return 0
+  fi
+  command -v claude 2>/dev/null
+}
+
 require_claude() {
-  if ! command_exists claude; then
+  if ! find_claude >/dev/null; then
     printf '%s\n' "Claude Code is required: https://code.claude.com/docs/en/installation" >&2
     printf '%s\n' "macOS/Linux: curl -fsSL https://claude.ai/install.sh | bash" >&2
     return 1
@@ -850,8 +870,9 @@ doctor_command() {
   failed=0
   printf 'Claudex %s doctor\n' "$CLAUDEX_VERSION"
 
-  if command_exists claude; then
-    printf '  [ok] Claude Code: %s\n' "$(claude --version 2>/dev/null | head -1)"
+  claude_bin=$(find_claude || true)
+  if [ -n "$claude_bin" ]; then
+    printf '  [ok] Claude Code: %s\n' "$("$claude_bin" --version 2>/dev/null | head -1)"
   else
     printf '  [fail] Claude Code missing: https://code.claude.com/docs/en/installation\n'
     failed=1
@@ -878,6 +899,12 @@ doctor_command() {
   fi
 
   printf '  [ok] configuration: port %s, model %s\n' "$PORT" "$MODEL"
+  if auth_files_exist; then
+    printf '  [ok] Codex OAuth credentials\n'
+  else
+    printf '  [fail] Codex OAuth credentials missing; run claudex login --no-browser\n'
+    failed=1
+  fi
   for sensitive in "$SETTINGS_FILE" "$CPA_CONFIG" "$HEADER_FILE"; do
     if [ -f "$sensitive" ]; then
       mode=$(file_mode "$sensitive" || true)
@@ -1161,7 +1188,9 @@ args_have_model() {
 
 launch_claude() {
   require_claude || exit 1
+  claude_bin=$(find_claude)
   load_settings || die "Claudex is not configured; run 'claudex setup'"
+  auth_files_exist || die "Codex OAuth credentials are missing; run 'claudex login --no-browser'"
   run_locked start_proxy || die "CLIProxyAPI is unavailable"
 
   effective_model=$(effective_model_from_args "$MODEL" "$@") || die "--model requires a value"
@@ -1180,9 +1209,9 @@ launch_claude() {
   export CLAUDE_CODE_SUBAGENT_MODEL="$effective_model"
 
   if args_have_model "$@"; then
-    exec claude "$@"
+    exec "$claude_bin" "$@"
   else
-    exec claude --model "$effective_model" "$@"
+    exec "$claude_bin" --model "$effective_model" "$@"
   fi
 }
 
